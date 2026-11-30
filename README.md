@@ -4,6 +4,10 @@
 
 Run [BotPsy-0.8B](https://huggingface.co/qvac/BotPsy-0.8B) locally from Rust on Linux. `botpsy` implements text inference and tokenization natively, with a CPU backend and optional Vulkan compute. It reads a local checkpoint; it does not download weights, call a hosted service, or execute tools.
 
+`botpsy` is a Cargo library for embedding inference directly in a Rust app. Your program owns the session, decides when to generate, and handles the output in the same process. The command-line examples are for trying the library; your app doesn't need to launch them or run an inference server.
+
+[llama.cpp](https://github.com/ggml-org/llama.cpp) is also embeddable, but it's a general-purpose C/C++ engine with broader model and hardware support. `botpsy` trades that breadth for a native Rust API focused on one exact checkpoint. It doesn't link to llama.cpp; the optional development verifier uses it as an independent reference.
+
 - **One supported model:** the publisher’s exact Q4_K_M-iMat GGUF. Other models, quantizations, and repacks are not supported.
 - **Stateful inference:** reuse model weights across sessions, append tokens, stream samples, and checkpoint a session for rollback.
 - **Text chat and tools:** encode BotPsy’s text chat format, preview text while sampling, and extract framed tool proposals only from a complete turn. Your application owns authorization and execution.
