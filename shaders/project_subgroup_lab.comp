@@ -1,0 +1,42 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+#include "quant.glsl"
+
+layout(local_size_x = 128) in;
+
+// At most one subtotal per local invocation. No full-subgroup assumption.
+shared float sums[128];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = pc.a[2] + gl_WorkGroupID.y;
+    if (!forward_active() || row >= pc.a[19] || t >= pc.a[1]) return;
+
+    uint width = pc.a[4];
+    uint blocks = width >> 8u;
+    uvec2 row_info = projection_row(row, blocks);
+    uint lane = gl_LocalInvocationID.x;
+    uint input_word = pc.a[3] + t * width + lane;
+    vec2 sum = vec2(0.0);
+    for (uint block = 0u; block < blocks; ++block) {
+        vec2 w = quant_pair(row_info.x, row_info.y, lane);
+        vec2 x = vec2(getf(input_word), getf(input_word + 128u));
+        sum = fma(w, x, sum);
+        row_info.x += row_info.y;
+        input_word += 256u;
+    }
+
+    float subtotal = subgroupAdd(sum.x + sum.y);
+    if (subgroupElect()) sums[gl_SubgroupID] = subtotal;
+    barrier();
+
+    if (lane == 0u) {
+        float total = sums[0];
+        for (uint i = 1u; i < gl_NumSubgroups; ++i) total += sums[i];
+        uvec2 dst = projection_output_row(row);
+        putf(dst.x + t * dst.y, total);
+    }
+}

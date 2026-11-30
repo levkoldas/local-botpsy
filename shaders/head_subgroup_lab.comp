@@ -1,0 +1,62 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "quant.glsl"
+#include "head_rank.glsl"
+
+layout(local_size_x = 128) in;
+
+shared bool run;
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    bool raw = pc.a[3] == 1u;
+    if (!raw) {
+        if (lane == 0u) run = ranked_head_active();
+        barrier();
+        if (!run) return;
+    }
+
+    // The pipeline requires full subgroups with size a multiple of 16.
+    // LocalInvocationIndex does not imply any particular subgroup mapping.
+    uint dot_lane = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint row_in_group = dot_lane >> 4u;
+    uint part = dot_lane & 15u;
+    uint first_row = gl_WorkGroupID.x * (raw ? 8u : 128u);
+    uint passes = raw ? 1u : 16u;
+    for (uint j = 0u; j < passes; ++j) {
+        uint tile_index = j * 8u + row_in_group;
+        uint row = first_row + tile_index;
+        uint weight = pc.a[4] + row * (4u * 53u);
+        float acc = 0.0;
+        for (uint b = 0u; b < 4u; ++b) {
+            uint block_word = weight + b * 53u;
+            float d = unpackHalf2x16(pc.weights.w[block_word]).x;
+            uint xbase = pc.a[5] + b * 256u;
+            for (uint k = part; k < 256u; k += 16u) {
+                acc = fma(quant_q6(block_word, k, d), getf(xbase + k), acc);
+            }
+        }
+
+        // XOR only the low four bits of the subgroup invocation ID. For
+        // part 0 this matches the 8/4/2/1 shared-memory addition tree.
+        acc += subgroupShuffleXor(acc, 8u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+        if (part == 0u) {
+            if (raw) {
+                putf(pc.a[6] + row, acc);
+            } else {
+                keys[tile_index] = ranked_score_key(penalize(acc, row));
+                ids[tile_index] = row;
+            }
+        }
+    }
+    if (raw) return;
+    // Passes only write disjoint slots. Publish all candidates before sorting.
+    barrier();
+    write_ranked_head(lane, pc.a[8]);
+}

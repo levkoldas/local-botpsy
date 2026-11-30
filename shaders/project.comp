@@ -1,0 +1,95 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef BOTPSY_PACKED_DOT
+#extension GL_EXT_integer_dot_product : require
+#endif
+#include "common.glsl"
+#include "quant.glsl"
+#ifdef BOTPSY_PACKED_DOT
+#include "packed_dot.glsl"
+#endif
+
+layout(local_size_x = 128) in;
+
+#ifdef BOTPSY_PACKED_DOT
+shared float sums[160]; // Up to four rows, each with eight second-level sums.
+#else
+// Separate slots for level two: no lane overwrites a sum another lane needs.
+shared float sums[136];
+#endif
+void main() {
+    uint t = pc.a[2] + gl_WorkGroupID.y;
+    if (!forward_active() || t >= pc.a[1]) return;
+
+    uint width = pc.a[4];
+    uint blocks = width >> 8u;
+    uint lane = gl_LocalInvocationID.x;
+#ifdef BOTPSY_PACKED_DOT
+    // One lane per 32 activations. Pack four/ two/ one independent
+    // rows into 128 lanes for the pinned K=1024/2048/3584 widths.
+    uint row_lanes = width == 1024u ? 32u : (width == 2048u ? 64u : 128u);
+    uint local_row = lane / row_lanes;
+    uint part = lane % row_lanes;
+    uint row = gl_WorkGroupID.x * (128u / row_lanes) + local_row;
+    bool live = row < pc.a[19];
+    float sum = 0.0;
+    uint block = part >> 3u;
+    if (live && block < blocks) {
+        uvec2 row_info = projection_row(row, blocks);
+        uint base = activation_group_word(pc.a[20], width, t, part);
+        sum = packed_group_dot(row_info.x + block * row_info.y, row_info.y, part & 7u,
+                               packed_activation_load(base));
+    }
+    sums[lane] = sum;
+    barrier();
+    uint second = 128u + local_row * 8u;
+    if (part < 8u) {
+        float a = 0.0;
+        float b = 0.0;
+        for (uint col = lane; col < (local_row + 1u) * row_lanes; col += 16u) {
+            a += sums[col];
+            b += sums[col + 8u];
+        }
+        sums[second + part] = a + b;
+    }
+    barrier();
+    if (part == 0u && live) {
+        float a = (sums[second] + sums[second + 1u]) + (sums[second + 2u] + sums[second + 3u]);
+        float b = (sums[second + 4u] + sums[second + 5u]) + (sums[second + 6u] + sums[second + 7u]);
+        uvec2 dst = projection_output_row(row);
+        putf(dst.x + t * dst.y, a + b);
+    }
+#else
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.a[19]) return;
+    uvec2 row_info = projection_row(row, blocks);
+    uint input_word = pc.a[3] + t * width + lane;
+    vec2 sum = vec2(0.0);
+    for (uint block = 0u; block < blocks; ++block) {
+        vec2 w = quant_pair(row_info.x, row_info.y, lane);
+        vec2 x = vec2(getf(input_word), getf(input_word + 128u));
+        sum = fma(w, x, sum);
+        row_info.x += row_info.y;
+        input_word += 256u;
+    }
+    sums[lane] = sum.x + sum.y;
+    barrier();
+
+    if (lane < 8u) {
+        float a = 0.0;
+        float b = 0.0;
+        for (uint col = lane; col < 128u; col += 16u) {
+            a += sums[col];
+            b += sums[col + 8u];
+        }
+        sums[128u + lane] = a + b;
+    }
+    barrier();
+    if (lane == 0u) {
+        float a = (sums[128] + sums[129]) + (sums[130] + sums[131]);
+        float b = (sums[132] + sums[133]) + (sums[134] + sums[135]);
+        uvec2 dst = projection_output_row(row);
+        putf(dst.x + t * dst.y, a + b);
+    }
+#endif
+}

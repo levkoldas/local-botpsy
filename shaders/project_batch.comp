@@ -1,0 +1,162 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef BOTPSY_PACKED_DOT
+#extension GL_EXT_integer_dot_product : require
+#endif
+#include "common.glsl"
+#include "quant.glsl"
+#ifdef BOTPSY_PACKED_DOT
+#include "packed_dot.glsl"
+#endif
+
+layout(local_size_x = 128) in;
+
+const uint M_TILE = 32u;
+const uint N_TILE = 8u;
+shared uvec2 packed_rows[M_TILE];
+
+#ifdef BOTPSY_PACKED_DOT
+// Stage 128 inputs at a time. Weight codes are transposed by word so four
+// sets of token lanes can reuse the same 32 rows of codes and factors.
+const uint PACKED_K_GROUPS = 4u;
+const uint PACKED_K_WORDS = PACKED_K_GROUPS * ACTIVATION_GROUP_WORDS;
+shared uint a_codes[PACKED_K_GROUPS][ACTIVATION_CODE_WORDS][M_TILE];
+shared uvec2 a_factors[PACKED_K_GROUPS][M_TILE];
+shared uint b_groups[N_TILE][PACKED_K_GROUPS][ACTIVATION_GROUP_WORDS];
+
+float batch_group_apply(uint block_words, uvec2 factors, ivec2 dots, uint t, uint g) {
+    ivec2 sums = ivec2(b_groups[t][g][ACTIVATION_SUM_WORD], b_groups[t][g][ACTIVATION_SUM_WORD + 1u]);
+    return packed_group_apply(block_words, factors, dots, sums, b_groups[t][g][ACTIVATION_SCALE_WORD]);
+}
+
+vec2 packed_batch(uint width, uint token_base, uint count, uint tile_rows, uint lane) {
+    uint col = lane % M_TILE;
+    uint part = lane / M_TILE;
+    uint token_lane = part * 2u;
+    uint t = token_base + token_lane;
+    bool second = t + 1u < count;
+    uvec2 row_info = uvec2(0u);
+    if (col < tile_rows) row_info = packed_rows[col];
+
+    vec2 sum = vec2(0.0);
+    // Projection widths are positive multiples of a 256-value weight block.
+    for (uint k = 0u;;) {
+        uint k_group = k / ACTIVATION_GROUP_WIDTH;
+        for (uint i = lane; i < N_TILE * PACKED_K_WORDS; i += 128u) {
+            uint token = i / PACKED_K_WORDS;
+            uint word = i % PACKED_K_WORDS;
+            if (token_base + token < count) {
+                uint src = activation_group_word(pc.a[20], width, token_base + token, k_group);
+                b_groups[token][word / ACTIVATION_GROUP_WORDS][word % ACTIVATION_GROUP_WORDS] = pc.arena.w[src + word];
+            }
+        }
+
+        if (col < tile_rows) {
+            uint block_word = row_info.x + (k >> 8u) * row_info.y;
+            uint group = (k_group & 7u) + part;
+            a_factors[part][col] = packed_weight_factors(block_word, row_info.y, group);
+            for (uint word = 0u; word < ACTIVATION_CODE_WORDS; ++word) {
+                a_codes[part][word][col] = packed_weight_codes(block_word, row_info.y, group, word);
+            }
+        }
+        barrier();
+
+        if (col < tile_rows && t < count) {
+            for (uint g = 0u; g < PACKED_K_GROUPS; ++g) {
+                ivec2 dots0 = ivec2(0);
+                ivec2 dots1 = ivec2(0);
+                for (uint word = 0u; word < ACTIVATION_CODE_WORDS / 2u; ++word) {
+                    uint hi = word + ACTIVATION_CODE_WORDS / 2u;
+                    uint wl = a_codes[g][word][col];
+                    uint wh = a_codes[g][hi][col];
+                    dots0 += ivec2(packed_dot4(wl, b_groups[token_lane][g][word]),
+                                   packed_dot4(wh, b_groups[token_lane][g][hi]));
+                    if (second) {
+                        dots1 += ivec2(packed_dot4(wl, b_groups[token_lane + 1u][g][word]),
+                                       packed_dot4(wh, b_groups[token_lane + 1u][g][hi]));
+                    }
+                }
+                uvec2 factors = a_factors[g][col];
+                sum.x += batch_group_apply(row_info.y, factors, dots0, token_lane, g);
+                if (second) sum.y += batch_group_apply(row_info.y, factors, dots1, token_lane + 1u, g);
+            }
+        }
+        k += PACKED_K_GROUPS * ACTIVATION_GROUP_WIDTH;
+        if (k >= width) break;
+        // Readers need to finish only before the next tile overwrites this one.
+        barrier();
+    }
+    return sum;
+}
+#else
+const uint K_TILE = 32u;
+// A is transposed during staging for adjacent output rows to read adjacent
+// shared-memory addresses. Padding avoids a full-bank stride on the writes.
+shared float a_tile[K_TILE][M_TILE + 1u];
+shared float b_tile[N_TILE][K_TILE];
+#endif
+
+void main() {
+    uint row_base = gl_WorkGroupID.x * M_TILE;
+    uint token_base = pc.a[2] + gl_WorkGroupID.y * N_TILE;
+    uint rows = pc.a[19];
+    uint count = pc.a[1];
+    if (!forward_active() || row_base >= rows || token_base >= count) return;
+
+    uint width = pc.a[4];
+    uint lane = gl_LocalInvocationID.x;
+    uint col = lane & 31u;
+    uint group = lane >> 5u;
+    uint token_lane = group * 2u;
+    uint t = token_base + token_lane;
+    uint tile_rows = min(M_TILE, rows - row_base);
+    if (lane < tile_rows) {
+        packed_rows[lane] = projection_row(row_base + lane, width >> 8u);
+    }
+    barrier();
+
+#ifdef BOTPSY_PACKED_DOT
+    vec2 sum = packed_batch(width, token_base, count, tile_rows, lane);
+#else
+    uint input_word = pc.a[3] + t * width;
+    bool live_token = t < count;
+    bool second_token = t + 1u < count;
+    bool live_cell = col < tile_rows && live_token;
+    vec2 sum = vec2(0.0);
+    // The validated projection width contains at least one full tile.
+    for (uint k = 0u;;) {
+        if (live_token) {
+            b_tile[token_lane][col] = getf(input_word + k + col);
+            b_tile[token_lane + 1u][col] = second_token ? getf(input_word + width + k + col) : 0.0;
+        }
+
+        uint block = k >> 8u;
+        uint index = (k & 255u) + col;
+        for (uint row = group; row < tile_rows; row += 4u) {
+            uvec2 row_info = packed_rows[row];
+            a_tile[col][row] = quant_value(row_info.x + block * row_info.y, row_info.y, index);
+        }
+        barrier();
+
+        // Only live cells read the shared tile; all lanes still stage live
+        // weights and synchronize before shared memory is read or reused.
+        if (live_cell) {
+            for (uint j = 0u; j < K_TILE; ++j) {
+                float w = a_tile[j][col];
+                vec2 x = vec2(b_tile[token_lane][j], b_tile[token_lane + 1u][j]);
+                sum = fma(vec2(w), x, sum);
+            }
+        }
+        k += K_TILE;
+        if (k >= width) break;
+        barrier();
+    }
+#endif
+
+    if (col < tile_rows && t < count) {
+        uvec2 dst = projection_output_row(row_base + col);
+        uint output_word = dst.x + t * dst.y;
+        putf(output_word, sum.x);
+        if (t + 1u < count) putf(output_word + dst.y, sum.y);
+    }
+}

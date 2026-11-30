@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "attention_rotary.glsl"
+
+layout(local_size_x = 128) in;
+
+void main() {
+    uint token = pc.a[2] + gl_WorkGroupID.y;
+    uint head = gl_WorkGroupID.x;
+    if (!forward_active() || token >= pc.a[1] || head >= 8u) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    bool rotate = lane < 32u;
+    // A lane owns both members of its rotary pair before any in-place store.
+    uint lo_dim = rotate ? lane : 2u * lane;
+    uint hi_dim = lo_dim + (rotate ? 32u : 1u);
+    uint src = pc.a[3] + (token * 8u + head) * 512u;
+    vec2 q = vec2(getf(src + lo_dim), getf(src + hi_dim));
+    const float reciprocal_width = 1.0 / 256.0;
+    float scale = reduce_rms_inverse(paired_squares(q), lane, reciprocal_width, 1e-6);
+    bool split_scale = scale == 0.0;
+    if (split_scale) {
+        scale = reduce_rms_inverse(paired_squares(q * NORM_DOWN), lane, reciprocal_width, 0.0);
+    }
+
+    vec2 gain = vec2(weightf(pc.a[6] + lo_dim), weightf(pc.a[6] + hi_dim));
+    if (rotate) {
+        q = rotary_rms_gain(q, gain, scale, split_scale, phase(position() + token, lane));
+    } else {
+        q = rms_gain(q, scale, split_scale, gain);
+    }
+    putf(src + lo_dim, q.x);
+    putf(src + hi_dim, q.y);
+}

@@ -1,0 +1,43 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+const uint LANES = 128u;
+const uint UNROLL = 8u;
+shared uint partial[128];
+
+void main() {
+    uint group = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationIndex;
+    uint words = pc.a[0];
+    // The same pipeline supplies a one-workgroup dispatch/fence probe.
+    if (words == 0u) {
+        if (lane == 0u) pc.arena.w[0] = 1u;
+        return;
+    }
+
+    uint stride = gl_NumWorkGroups.x * LANES * UNROLL;
+    uvec4 lo = uvec4(0u);
+    uvec4 hi = uvec4(0u);
+    for (uint i = group * LANES * UNROLL + lane; i < words; i += stride) {
+        if (words - i > (UNROLL - 1u) * LANES) {
+            lo += uvec4(pc.weights.w[i], pc.weights.w[i + LANES],
+                        pc.weights.w[i + 2u * LANES], pc.weights.w[i + 3u * LANES]);
+            hi += uvec4(pc.weights.w[i + 4u * LANES], pc.weights.w[i + 5u * LANES],
+                        pc.weights.w[i + 6u * LANES], pc.weights.w[i + 7u * LANES]);
+        } else {
+            for (uint j = i; j < words; j += LANES) lo.x += pc.weights.w[j];
+        }
+    }
+
+    // Consume every loaded word while limiting writes to one checksum per group.
+    uvec4 sum = lo + hi;
+    partial[lane] = (sum.x + sum.y) + (sum.z + sum.w);
+    barrier();
+    for (uint step = LANES / 2u; step != 0u; step >>= 1u) {
+        if (lane < step) partial[lane] += partial[lane + step];
+        barrier();
+    }
+    if (lane == 0u) pc.arena.w[group] = partial[0];
+}

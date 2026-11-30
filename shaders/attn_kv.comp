@@ -1,0 +1,51 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "attention_rotary.glsl"
+
+layout(local_size_x = 128) in;
+
+shared vec2 rotary_imag[16];
+
+void main() {
+    uint token = gl_WorkGroupID.y;
+    uint head = gl_WorkGroupID.x;
+    if (!forward_active() || token >= pc.a[1] || head >= 2u) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint dim = 2u * lane;
+    uint src = pc.a[3] + token * 1024u + head * 256u;
+    vec2 key = vec2(getf(src + dim), getf(src + dim + 1u));
+    // Publish only the imaginary half. The real lanes will rotate and pack both.
+    if (lane >= 16u && lane < 32u) rotary_imag[lane - 16u] = key;
+    const float reciprocal_width = 1.0 / 256.0;
+    float scale = reduce_rms_inverse(paired_squares(key), lane, reciprocal_width, 1e-6);
+    bool split_scale = scale == 0.0;
+    if (split_scale) {
+        scale = reduce_rms_inverse(paired_squares(key * NORM_DOWN), lane, reciprocal_width, 0.0);
+    }
+
+    uint pos = position() + token;
+    uint cache_word = (head * pc.control.w[9] + pos) * 128u + lane;
+    if (lane < 16u || lane >= 32u) {
+        vec2 gain = vec2(weightf(pc.a[6] + dim), weightf(pc.a[6] + dim + 1u));
+        Words keys = cache_buffer(11u);
+        uint dst = pc.a[4] + cache_word;
+        if (lane < 16u) {
+            // The normalization reduction already made the shared half visible.
+            vec2 imag_gain = vec2(weightf(pc.a[6] + dim + 32u), weightf(pc.a[6] + dim + 33u));
+            vec2 imag = rotary_imag[lane];
+            vec2 a = rotary_rms_gain(vec2(key.x, imag.x), vec2(gain.x, imag_gain.x),
+                                     scale, split_scale, phase(pos, dim));
+            vec2 b = rotary_rms_gain(vec2(key.y, imag.y), vec2(gain.y, imag_gain.y),
+                                     scale, split_scale, phase(pos, dim + 1u));
+            keys.w[dst + 16u] = packHalf2x16(vec2(a.y, b.y));
+            key = vec2(a.x, b.x);
+        } else {
+            key = rms_gain(key, scale, split_scale, gain);
+        }
+        keys.w[dst] = packHalf2x16(key);
+    }
+    vec2 value = vec2(getf(src + 512u + dim), getf(src + 512u + dim + 1u));
+    cache_buffer(13u).w[pc.a[5] + cache_word] = packHalf2x16(value);
+}

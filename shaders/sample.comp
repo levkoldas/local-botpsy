@@ -1,0 +1,201 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "history.glsl"
+#include "sampling_math.glsl"
+layout(local_size_x=1) in;
+
+float draw() {
+    uint index = pc.control.w[8];
+    // Generated count is bounded by MAX_CONTEXT, so the high counter word is zero.
+    uvec4 c = uvec4(index >> 2u, 0, 0, 0);
+    uvec2 k = uvec2(pc.control.w[6], pc.control.w[7]);
+    for (uint i = 0u; i < 10u; ++i) {
+        uint hi0, lo0, hi1, lo1;
+        umulExtended(c.x, 0xd2511f53u, hi0, lo0);
+        umulExtended(c.z, 0xcd9e8d57u, hi1, lo1);
+        c = uvec4(hi1 ^ c.y ^ k.x, lo1, hi0 ^ c.w ^ k.y, lo0);
+        k += uvec2(0x9e3779b9u, 0xbb67ae85u);
+    }
+    return float(c[index & 3u] >> 8u) * (1.0 / 16777216.0);
+}
+
+// Bounded terminal merge: at most four sorted lists and 20 output ranks.
+// This is per-invocation storage, not an array copied out of a function.
+const uint MERGE_MAX_LISTS = 4u;
+uvec2 ranked[20];
+
+uvec2 pair_at(uint at) {
+    return uvec2(pc.arena.w[at], pc.arena.w[at + 1u]);
+}
+
+void merge_prefix(uint base, uint count, uint lists) {
+    uvec2 heads[MERGE_MAX_LISTS];
+    uint next_word[MERGE_MAX_LISTS];
+    for (uint i = 0u; i < lists; ++i) {
+        uint at = base + 2u * i * count;
+        heads[i] = pair_at(at);
+        next_word[i] = at + 2u;
+    }
+    for (uint rank = 0u; rank < count; ++rank) {
+        uint winner = 0u;
+        uvec2 best = heads[0];
+        for (uint i = 1u; i < lists; ++i) {
+            uvec2 other = heads[i];
+            if (rank_better(other.x, other.y, best.x, best.y)) {
+                winner = i;
+                best = other;
+            }
+        }
+        ranked[rank] = best;
+        // Each input has count entries, so no list is exhausted before the
+        // final output. Do not fetch a successor after emitting that rank.
+        if (rank + 1u < count) {
+            heads[winner] = pair_at(next_word[winner]);
+            next_word[winner] += 2u;
+        }
+    }
+}
+
+uint score_bits_at(uint base, uint rank, bool merged) {
+    uint key = merged ? ranked[rank].x : pc.arena.w[base + 2u * rank];
+    return ranked_score_bits(key);
+}
+
+float relative_mass(float delta) {
+    return delta == 0.0 ? 1.0 : (isinf(delta) ? 0.0 : exp(delta));
+}
+
+void main() {
+    if (!sample_active()) return;
+    uint base = pc.a[3];
+    uint count = pc.a[6];
+    // Fuse the last merge when the recorder leaves more than one list.
+    uint lists = pc.a[11];
+    uint id;
+    if (count == 1u) {
+        id = lists > 1u ? best_of_singletons(base, lists).y : pc.arena.w[base + 1u];
+    } else {
+        bool merged = lists > 1u;
+        if (merged) merge_prefix(base, count, lists);
+        uint peak_bits = score_bits_at(base, 0u, merged);
+        float rel[20];
+        // Store untempered masses for the nucleus pass, then overwrite the
+        // retained prefix with cumulative tempered masses for the draw.
+        float cdf[20];
+        cdf[0] = 1.0;
+        float peak = uintBitsToFloat(peak_bits);
+        float temperature = uintBitsToFloat(pc.a[8]);
+        float top_p = uintBitsToFloat(pc.a[9]);
+        float min_p = uintBitsToFloat(pc.a[10]);
+        bool nucleus = top_p != 1.0;
+        bool min_filter = min_p != 0.0;
+        bool unit_temperature = temperature == 1.0;
+        // At larger temperatures a subnormal gap rounds to unit F32 weight.
+        bool tiny_temperature = temperature < uintBitsToFloat(0x0d800000u); // 2^-100
+        float cutoff = 0.0;
+        if (nucleus) {
+            float delta = uintBitsToFloat(score_bits_at(base, 1u, merged)) - peak;
+            float second = relative_mass(delta);
+            // If rank two fails min-p, only the peak survives. Leave the
+            // nucleus budget at zero so we skip the denominator and the draw.
+            if (second >= min_p) {
+                if (!unit_temperature) rel[1] = delta;
+                cdf[1] = second;
+                cutoff = 1.0 + second;
+                for (uint i = 2u; i < count; ++i) {
+                    delta = uintBitsToFloat(score_bits_at(base, i, merged)) - peak;
+                    if (!unit_temperature) rel[i] = delta;
+                    float mass = relative_mass(delta);
+                    cdf[i] = mass;
+                    cutoff += mass;
+                }
+                cutoff *= top_p;
+            }
+        }
+        float sum = 1.0;
+        float cumulative = 1.0;
+        uint n = 1u;
+        uint last_positive = 0u;
+        for (uint i = 1u; i < count && (!nucleus || cumulative < cutoff); ++i) {
+            float delta = 0.0;
+            float untempered;
+            if (nucleus) {
+                if (!unit_temperature) delta = rel[i];
+                untempered = cdf[i];
+            } else {
+                delta = uintBitsToFloat(score_bits_at(base, i, merged)) - peak;
+                untempered = (min_filter || unit_temperature) ? relative_mass(delta) : 0.0;
+            }
+            if (min_filter && untempered < min_p) break;
+            float weight;
+            if (unit_temperature) {
+                weight = untempered;
+            } else if (tiny_temperature) {
+                // Beyond 128 temperatures the mass rounds to zero even if
+                // subtraction rounded or flushed a subnormal operand.
+                if (delta <= -128.0 * temperature) {
+                    weight = 0.0;
+                } else {
+                    uint bits = score_bits_at(base, i, merged);
+                    if (bits == peak_bits) {
+                        weight = 1.0;
+                    } else {
+                        // The nearby, distinct scores are small enough to
+                        // scale exactly. Recover both input and output denormals
+                        // before subtracting, even when the gap itself is normal.
+                        precise float gap = scale_f32_up_24(bits) - scale_f32_up_24(peak_bits);
+                        weight = exp(gap / (temperature * F32_UP_24));
+                    }
+                }
+            } else if (delta == 0.0) {
+                weight = 1.0;
+            } else {
+                float scaled;
+                if (delta <= -uintBitsToFloat(0x7f7fffffu)) {
+                    // Overflow can saturate to -MAX under round-toward-zero.
+                    // Divide the halved gap by the halved temperature; this
+                    // also works when the ordinary gap is exactly -MAX.
+                    float score = uintBitsToFloat(score_bits_at(base, i, merged));
+                    precise float half_gap = score * 0.5 - peak * 0.5;
+                    scaled = sampling_divide(half_gap, temperature * 0.5);
+                } else {
+                    scaled = sampling_divide(delta, temperature);
+                }
+                weight = isinf(scaled) ? 0.0 : exp(scaled);
+            }
+            sum += weight;
+            cdf[i] = sum;
+            if (weight > 0.0) last_positive = i;
+            n = i + 1u;
+            if (nucleus) {
+                cumulative += untempered;
+            }
+        }
+        // Follow the CDF using ranks only; fetch the selected token ID once.
+        // Keep the last positive rank if the target rounds to the endpoint.
+        uint selected = last_positive;
+        if (n > 1u) {
+            float target = draw() * sum;
+            for (uint i = 0u; i < n; ++i) {
+                if (cdf[i] > target) {
+                    selected = i;
+                    break;
+                }
+            }
+        }
+        id = merged ? ranked[selected].y : pc.arena.w[base + 2u * selected + 1u];
+    }
+    uint at = pc.control.w[2];
+#ifdef BOTPSY_LAB
+    // The teacher pipeline is recorded only for singleton requests.
+    pc.control.w[88u] = id;
+    id = pc.control.w[IO_INPUT];
+#endif
+    if (pc.a[7] != 0u) history_push(pc.a[4], pc.a[5], id);
+    pc.control.w[IO_OUTPUT + at] = id;
+    pc.control.w[1] = id;
+    pc.control.w[2] = at + 1u;
+    pc.control.w[3] = uint(id == 248044u || id == 248046u);
+    pc.control.w[8] += 1u;
+}

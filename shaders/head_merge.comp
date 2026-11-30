@@ -1,0 +1,118 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "sampling_math.glsl"
+layout(local_size_x=128) in;
+// Eight input lists of at most 32 padded entries, and their first merge.
+shared uvec2 entries[384];
+
+bool better(uvec2 a, uvec2 b) {
+    return rank_better(a.x, a.y, b.x, b.y);
+}
+
+uvec2 fold_entries(uint first, uint step, uint count) {
+    uvec2 best = entries[first];
+    for (uint i = 1u; i < count; ++i) {
+        uvec2 next = entries[first + i * step];
+        best = better(next, best) ? next : best;
+    }
+    return best;
+}
+
+void merge_argmax(uint lane) {
+    // Two contiguous sets of loads cover 256 singleton lists per workgroup.
+    // Keep this fan-in in sync with ARGMAX_MERGE_FAN_IN in the recorder.
+    uint i = 2u * gl_WorkGroupSize.x * gl_WorkGroupID.x + lane;
+    uint j = i + gl_WorkGroupSize.x;
+    uint count = pc.a[5];
+    uint src = pc.a[3];
+    // An unsigned key of zero sorts below every finite score.
+    uvec2 best = uvec2(0u, 0xffffffffu);
+    if (i < count) best = uvec2(pc.arena.w[src + 2u * i], pc.arena.w[src + 2u * i + 1u]);
+    if (j < count) {
+        uvec2 next = uvec2(pc.arena.w[src + 2u * j], pc.arena.w[src + 2u * j + 1u]);
+        if (better(next, best)) best = next;
+    }
+    entries[lane] = best;
+    barrier();
+    // Each active lane reads its own stripe and overwrites only its first slot.
+    const uint stripes = 16u;
+    if (lane < stripes) entries[lane] = fold_entries(lane, stripes, gl_WorkGroupSize.x / stripes);
+    barrier();
+    if (lane == 0u) {
+        uvec2 winner = fold_entries(0u, 1u, stripes);
+        uint dst = pc.a[4] + 2u * gl_WorkGroupID.x;
+        pc.arena.w[dst] = winner.x;
+        pc.arena.w[dst + 1u] = winner.y;
+    }
+}
+
+// Find which prefixes of the two sorted lists precede the output rank.
+// Each input has at least rank + 1 entries. Ties take the left list first.
+uvec2 pair_at(uint a, uint b, uint rank) {
+    uint lo = 0u;
+    uint hi = rank;
+    while (lo < hi) {
+        uint i = (lo + hi) >> 1u;
+        uint j = rank - i;
+        if (better(entries[b + j - 1u], entries[a + i])) hi = i;
+        else lo = i + 1u;
+    }
+    uvec2 left = entries[a + lo];
+    uvec2 right = entries[b + rank - lo];
+    return better(right, left) ? right : left;
+}
+
+void main() {
+    // No invocation in this dispatch changes the sampling control words.
+    if (!sample_active()) return;
+    uint lane = gl_LocalInvocationIndex;
+    uint top = pc.a[6];
+    if (top == 1u) {
+        merge_argmax(lane);
+        return;
+    }
+    uint start = gl_WorkGroupID.x * 8u;
+    uint dst = pc.a[4] + 2u * gl_WorkGroupID.x * top;
+    uint lists = min(8u, pc.a[5] - start);
+    uint src = pc.a[3] + 2u * start * top;
+    if (lists == 1u) {
+        if (lane < top) {
+            pc.arena.w[dst + 2u * lane] = pc.arena.w[src + 2u * lane];
+            pc.arena.w[dst + 2u * lane + 1u] = pc.arena.w[src + 2u * lane + 1u];
+        }
+        return;
+    }
+    uint shift = uint(findMSB(top - 1u) + 1);
+    uint span = 1u << shift;
+    uint rank = lane & (span - 1u);
+    if (rank < top) {
+        for (uint i = lane >> shift; i < lists; i += 128u >> shift) {
+            uint at = src + 2u * (i * top + rank);
+            entries[(i << shift) + rank] = uvec2(pc.arena.w[at], pc.arena.w[at + 1u]);
+        }
+    }
+    barrier();
+
+    uint bank = 0u;
+    while (lists > 2u) {
+        uint next = (lists + 1u) >> 1u;
+        uint write_bank = 256u - bank;
+        uint pair = lane >> shift;
+        if (rank < top && pair < next) {
+            uint a = bank + ((2u * pair) << shift);
+            uvec2 value = 2u * pair + 1u < lists
+                ? pair_at(a, a + span, rank)
+                : entries[a + rank];
+            entries[write_bank + lane] = value;
+        }
+        barrier();
+        bank = write_bank;
+        lists = next;
+    }
+    if (lane < top) {
+        uvec2 value = pair_at(bank, bank + span, lane);
+        pc.arena.w[dst + 2u * lane] = value.x;
+        pc.arena.w[dst + 2u * lane + 1u] = value.y;
+    }
+}

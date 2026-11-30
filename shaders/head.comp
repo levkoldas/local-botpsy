@@ -1,0 +1,125 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef BOTPSY_PACKED_DOT
+#extension GL_EXT_integer_dot_product : require
+#endif
+#ifdef BOTPSY_HEAD_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+#include "common.glsl"
+#include "quant.glsl"
+#include "head_rank.glsl"
+#ifdef BOTPSY_PACKED_DOT
+#include "packed_dot.glsl"
+#endif
+#ifdef BOTPSY_HEAD_BLOCK_MAJOR
+#include "tied_q6.glsl"
+#endif
+layout(local_size_x=128) in;
+
+#ifndef BOTPSY_HEAD_SUBGROUP
+shared float dot_part[256];
+#endif
+shared bool run;
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    bool raw = pc.a[3] == 1u;
+    if (!raw) {
+        if (lane == 0u) run = ranked_head_active();
+        barrier();
+        if (!run) return;
+    }
+#ifdef BOTPSY_HEAD_SUBGROUP
+    // The pipeline provides full 16- or 32-lane subgroups. The mapping
+    // from LocalInvocationIndex to subgroup IDs is implementation-defined.
+    uint dot_lane = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+#else
+    uint dot_lane = lane;
+#endif
+    uint row_in_group = dot_lane >> 4u;
+    uint part = dot_lane & 15u;
+#ifdef BOTPSY_PACKED_DOT
+    // Reuse the packed activation groups for raw readout as well as ranking.
+    uint passes = 16u;
+    uint first_row = gl_WorkGroupID.x * 128u;
+#else
+    uint passes = raw ? 1u : 16u;
+    uint first_row = gl_WorkGroupID.x * (raw ? 8u : 128u);
+#endif
+#ifdef BOTPSY_PACKED_DOT
+    // The lane owns groups in two Q6_K blocks, identical for every row
+    // processed by this lane.
+    uint group = part & 7u;
+    uint block = part >> 3u;
+    uint xbase = activation_group_word(pc.a[20], 1024u, 0u, part);
+    PackedActivation x0 = packed_activation_load(xbase);
+    PackedActivation x1 = packed_activation_load(xbase + 16u * ACTIVATION_GROUP_WORDS);
+#endif
+    for (uint j = 0u; j < passes; ++j) {
+        uint tile_index = j * 8u + row_in_group;
+        uint row = first_row + tile_index;
+#ifdef BOTPSY_HEAD_BLOCK_MAJOR
+        uint weight = tied_q6_block_word(pc.a[4], row, 0u, true);
+        const uint stride = TIED_Q6_TILE_ROWS * TIED_Q6_BLOCK_WORDS;
+#else
+        uint weight = pc.a[4] + row * (4u * 53u);
+        const uint stride = 53u;
+#endif
+#ifdef BOTPSY_PACKED_DOT
+        float acc = packed_group_dot(weight + block * stride, 53u, group, x0)
+                  + packed_group_dot(weight + (block + 2u) * stride, 53u, group, x1);
+#else
+        float acc = 0.0;
+        for (uint b = 0u; b < 4u; ++b) {
+            uint block_word = weight + b * stride;
+            float d = unpackHalf2x16(pc.weights.w[block_word]).x;
+            uint xbase = pc.a[5] + b * 256u;
+            for (uint k = part; k < 256u; k += 16u) {
+                acc = fma(quant_q6(block_word, k, d), getf(xbase + k), acc);
+            }
+        }
+#endif
+#ifdef BOTPSY_HEAD_SUBGROUP
+        // Each shuffle stays within its 16-lane row. The result in part
+        // zero uses the same 8/4/2/1 addition tree as the shared fallback.
+        uint sublane = gl_SubgroupInvocationID;
+        acc += subgroupShuffle(acc, sublane ^ 8u);
+        acc += subgroupShuffle(acc, sublane ^ 4u);
+        acc += subgroupShuffle(acc, sublane ^ 2u);
+        acc += subgroupShuffle(acc, sublane ^ 1u);
+#else
+        // Adjacent passes use different banks, so the next pass can
+        // publish its dots while this pass's row leaders finish reading.
+        uint slot = (j & 1u) * 128u + lane;
+        dot_part[slot] = acc;
+        barrier();
+        // Keep the 8/4 level in parallel. No writer reads a peer's slot.
+        if (part < 4u) {
+            precise float sum = (acc + dot_part[slot + 8u])
+                              + (dot_part[slot + 4u] + dot_part[slot + 12u]);
+            dot_part[slot] = sum;
+        }
+        barrier();
+#endif
+        if (part == 0u) {
+#ifdef BOTPSY_HEAD_SUBGROUP
+            float score = acc;
+#else
+            precise float score = (dot_part[slot] + dot_part[slot + 2u])
+                                + (dot_part[slot + 1u] + dot_part[slot + 3u]);
+#endif
+            if (raw) {
+                putf(pc.a[6] + row, score);
+            } else {
+                keys[tile_index] = ranked_score_key(penalize(score, row));
+                ids[tile_index] = row;
+            }
+        }
+    }
+    if (raw) return;
+    // Publish every pass's disjoint candidate slots before ranking.
+    barrier();
+    write_ranked_head(lane, pc.a[8]);
+}

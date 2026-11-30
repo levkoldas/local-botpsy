@@ -1,0 +1,103 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "gdn_tri_lab.glsl"
+#include "gdn_rates.glsl"
+
+layout(local_size_x = 128) in;
+
+const uint ROWS = DIM / LANES;
+const uint SLABS = DIM / ROWS;
+const uint U_STRIDE = MAX_COUNT + LANES;
+shared vec2 basis[128];
+shared vec2 coeff[64];
+shared vec2 rates; // Inherited decay and beta for this step.
+shared vec4 partial[128];
+shared float innovations[ROWS * U_STRIDE];
+
+vec4 load4(uvec4 p) {
+    return vec4(getf(p.x), getf(p.y), getf(p.z), getf(p.w));
+}
+
+void store4(uvec4 p, vec4 v) {
+    putf(p.x, v.x);
+    putf(p.y, v.y);
+    putf(p.z, v.z);
+    putf(p.w, v.w);
+}
+
+// Grid [16, 16, 1]: one workgroup owns 8 disjoint value rows of one head.
+void main() {
+    uint slab = gl_WorkGroupID.x;
+    uint head = gl_WorkGroupID.y;
+    uint count = pc.a[1];
+    if (count < 2u || count > MAX_COUNT || slab >= SLABS || head >= HEADS || !forward_active()) return;
+
+    uint lid = gl_LocalInvocationID.x;
+    uint local_row = lid / LANES;
+    uint lane = lid % LANES;
+    uint element = head * DIM + slab * ROWS + local_row;
+    uint state = pc.a[9] + element * DIM;
+    uint scratch = tri_head_scratch(head);
+    uint u_base = local_row * U_STRIDE;
+    uvec4 lo = lane + uvec4(0u, LANES, 2u * LANES, 3u * LANES);
+    uvec4 hi = lo + 4u * LANES;
+    bool cold = position() == 0u;
+    vec4 initial_lo = cold ? vec4(0.0) : load4(state + lo);
+    vec4 initial_hi = cold ? vec4(0.0) : load4(state + hi);
+    float final_inherited = getf(scratch + INHERITED_OFFSET + count - 1u);
+    vec4 final_lo = final_inherited * initial_lo;
+    vec4 final_hi = final_inherited * initial_hi;
+
+    for (uint t = 0u; t < count; ++t) {
+        uint q = pc.a[3] + t * QKV_STRIDE + head * DIM + lid;
+        uint row = scratch + t * MAX_COUNT;
+        basis[lid] = vec2(getf(q + LINEAR), getf(q));
+        if (lid < t) {
+            coeff[lid] = vec2(getf(row + lid), getf(row + P_OFFSET + lid));
+        } else if (lid == t) {
+            // No diagonal L. Keep the final-state tail factor in its place.
+            coeff[t] = vec2(getf(scratch + FINAL_TAIL_OFFSET + t), getf(row + P_OFFSET + t));
+        }
+        if (lid == 0u) {
+            rates = vec2(getf(scratch + INHERITED_OFFSET + t), getf(tri_rates(t, head) + HEADS));
+        }
+        barrier();
+        float final_tail = coeff[t].x;
+
+        vec4 k_lo = vec4(basis[lo.x].x, basis[lo.y].x, basis[lo.z].x, basis[lo.w].x);
+        vec4 k_hi = vec4(basis[hi.x].x, basis[hi.y].x, basis[hi.z].x, basis[hi.w].x);
+        vec4 q_lo = vec4(basis[lo.x].y, basis[lo.y].y, basis[lo.z].y, basis[lo.w].y);
+        vec4 q_hi = vec4(basis[hi.x].y, basis[hi.y].y, basis[hi.z].y, basis[hi.w].y);
+        vec2 prior = vec2(0.0);
+        for (uint j = lane; j < t; j += LANES) {
+            prior = fma(coeff[j], vec2(innovations[u_base + j]), prior);
+        }
+        partial[lid] = vec4(dot(initial_lo, k_lo) + dot(initial_hi, k_hi),
+                            dot(initial_lo, q_lo) + dot(initial_hi, q_hi), prior);
+        barrier();
+        if (lane < 4u) {
+            partial[lid] = (partial[lid] + partial[lid + 4u]) + (partial[lid + 8u] + partial[lid + 12u]);
+        }
+        barrier();
+        if (lane == 0u) {
+            vec4 sums = (partial[lid] + partial[lid + 1u]) + (partial[lid + 2u] + partial[lid + 3u]);
+            float v = getf(pc.a[3] + t * QKV_STRIDE + 2u * LINEAR + element);
+            float residual = fma(-rates.x, sums.x, v);
+            float r = gdn_innovation(residual, v, sums.x, rates.x, rates.y);
+            float u = r - sums.z; // Forward substitution in (I + L) U = R.
+            innovations[u_base + t] = u;
+            float y = fma(rates.x, sums.y, sums.w);
+            putf(pc.a[10] + t * LINEAR + element, fma(coeff[t].y, u, y));
+        }
+        // Publishes U_t and orders all staging reads before the next iteration.
+        barrier();
+        float update = final_tail * innovations[u_base + t];
+        final_lo = fma(vec4(update), k_lo, final_lo);
+        final_hi = fma(vec4(update), k_hi, final_hi);
+    }
+
+    // No other workgroup reads or writes these rows of S0.
+    store4(state + lo, final_lo);
+    store4(state + hi, final_hi);
+}

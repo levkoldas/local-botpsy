@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x=128) in;
+
+void main() {
+    if (!forward_active()) return;
+    uint i = gl_GlobalInvocationID.x;
+    uint t = pc.a[2] + gl_WorkGroupID.y;
+    uint n = pc.a[6];
+    if (i >= n || t >= pc.a[1]) return;
+    uint dst = pc.a[4] + t * n + i;
+    if (pc.a[3] == 0u) {
+        putf(dst, add_residual(getf(dst), getf(pc.a[5] + t * n + i)));
+    } else {
+        uint src = pc.a[5] + (2u * t) * n + i;
+        putf(dst, silu_product(getf(src), getf(src + n)));
+    }
+}

@@ -1,0 +1,80 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "gdn_tri_lab.glsl"
+#include "gdn_rates.glsl"
+
+layout(local_size_x = 128) in;
+
+const uint PAIRS = DIM / LANES;
+shared vec2 basis[128];
+shared float decay[64];
+shared float beta;
+shared vec2 partial[128];
+
+// Grid [count, 16, 1]: one workgroup builds one causal coefficient row.
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint head = gl_WorkGroupID.y;
+    uint count = pc.a[1];
+    if (count < 2u || count > MAX_COUNT || t >= count || head >= HEADS || !forward_active()) return;
+
+    uint lid = gl_LocalInvocationID.x;
+    uint base = pc.a[3] + head * DIM;
+    uint q = base + t * QKV_STRIDE + lid;
+    uint scratch = tri_head_scratch(head);
+    basis[lid] = vec2(getf(q + LINEAR), getf(q));
+    if (lid <= t) decay[lid] = getf(tri_rates(lid, head));
+    if (lid == 0u) beta = getf(tri_rates(t, head) + HEADS);
+    barrier();
+
+    // Build strict tails right-to-left, so an older large negative g never
+    // enters a shorter interval. Only nonpositive logs are added; -Inf is
+    // valid, including when an earlier tail already contains -Inf.
+    if (lid == 0u) {
+        float tail = 0.0;
+        for (uint j = t; j > 0u; --j) {
+            float g = decay[j];
+            decay[j] = tail;
+            tail += g;
+        }
+        putf(scratch + INHERITED_OFFSET + t, exp(tail + decay[0]));
+        decay[0] = tail;
+    }
+    barrier();
+    if (lid <= t) {
+        float d = exp(decay[lid]);
+        decay[lid] = d;
+        if (t + 1u == count) putf(scratch + FINAL_TAIL_OFFSET + lid, d);
+    }
+    barrier();
+
+    // Sixteen lanes per j; share the target K_t and Q_t across all pairs.
+    uint pair = lid / LANES;
+    uint lane = lid % LANES;
+    uint row = t * MAX_COUNT;
+    for (uint first = 0u; first <= t; first += PAIRS) {
+        uint j = first + pair;
+        vec2 dots = vec2(0.0);
+        if (j <= t) {
+            uint key = base + j * QKV_STRIDE + LINEAR;
+            for (uint d = lane; d < DIM; d += LANES) {
+                dots = fma(vec2(getf(key + d)), basis[d], dots);
+            }
+        }
+        partial[lid] = dots;
+        barrier();
+        if (lane == 0u && j <= t) {
+            vec2 sum = vec2(0.0);
+            for (uint i = 0u; i < LANES; ++i) sum += partial[lid + i];
+            // L_tj = beta_t D(t,j) <k_j,k_t>; P_tj = D(t,j) <k_j,q_t>.
+            if (j < t) {
+                float d = decay[j];
+                float l = beta < 0.0 ? gdn_beta_product(d * sum.x, beta, 1.0) : (beta * d) * sum.x;
+                putf(scratch + row + j, l);
+            }
+            putf(scratch + P_OFFSET + row + j, decay[j] * sum.y);
+        }
+        barrier(); // Finish all reads of partial before the next tile.
+    }
+}

@@ -1,0 +1,28 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "history.glsl"
+layout(local_size_x=1) in;
+
+const uint APPEND_HISTORY_FROM = 10u; // src/vulkan/mod.rs
+
+void main() {
+    if (!forward_active()) return;
+    uint first = position();
+    uint count = pc.a[1];
+    uint next = first + count;
+    if (pc.a[3] == 1u) {
+        uint history_from = pc.control.w[APPEND_HISTORY_FROM];
+        if (next > history_from) {
+            uint begin = pc.a[6];
+            if (history_from > first) begin = max(begin, history_from - first);
+            // Reset either at the start of a fresh prefix or at the first
+            // token of a complete replacement window. Earlier chunks do
+            // not read or write the old ring at all.
+            bool reset = first == 0u || (history_from != 0u && first + begin == history_from);
+            history_append(pc.a[4], pc.a[5], begin, count, reset);
+        }
+    }
+    pc.control.w[0] = next;
+    pc.control.w[1] = NONE;
+}

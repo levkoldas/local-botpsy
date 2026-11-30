@@ -1,0 +1,14 @@
+# Cargo output and the documented local fixture, oracle, and benchmark workspace.
+/target/
+/models/
+
+# Checkpoints and partial downloads outside the local model directories.
+*.gguf
+*.gguf.*
+*.safetensors
+*.safetensors.*
+**/.cache/huggingface/
+
+# Local environment files are not part of the source release.
+.env
+.env.*

@@ -1,0 +1,22 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "head_rank.glsl"
+
+layout(local_size_x = 128) in;
+shared bool run;
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    if (lane == 0u) run = ranked_head_active();
+    barrier();
+    if (!run) return;
+
+    // Unlike the projected head, a lane owns one complete raw score.
+    Words logits = Words(uvec2(pc.a[4], pc.a[5]));
+    uint id = gl_WorkGroupID.x * HEAD_ROWS + lane;
+    keys[lane] = ranked_score_key(penalize(uintBitsToFloat(logits.w[id]), id));
+    ids[lane] = id;
+    barrier();
+    write_ranked_head(lane, pc.a[8]);
+}

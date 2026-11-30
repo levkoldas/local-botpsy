@@ -1,0 +1,87 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "activation.glsl"
+
+layout(local_size_x = ACTIVATION_CODE_WORDS) in;
+shared uint magnitudes[ACTIVATION_CODE_WORDS];
+shared int sums[ACTIVATION_CODE_WORDS];
+
+// Below 254 * 2^-126, every magnitude fits in a uint count of 2^-149
+// units. Decode the bits without feeding a subnormal into FP arithmetic.
+uint tiny_units(uint magnitude) {
+    uint exponent = magnitude >> 23u;
+    if (exponent == 0u) return magnitude;
+    return ((magnitude & 0x007fffffu) | 0x00800000u) << (exponent - 1u);
+}
+
+void main() {
+    uint group = gl_WorkGroupID.x;
+    uint token = pc.a[2] + gl_WorkGroupID.y;
+    uint width = pc.a[4];
+    if (token >= pc.a[1] || group >= width / ACTIVATION_GROUP_WIDTH) return;
+
+    uint lane = gl_LocalInvocationIndex;
+    uint guard = pc.a[19];
+    if (guard == 0u && !forward_active()) return;
+    // No invocation in this dispatch writes control. All lanes therefore
+    // take the same branch without a shared flag or workgroup barrier.
+    if (guard == 2u && !sample_active()) return;
+
+    uint src = pc.a[3] + token * width + group * ACTIVATION_GROUP_WIDTH + 4u * lane;
+#ifdef BOTPSY_GATED_PACK
+    src += token * width;
+    vec4 gate = vec4(getf(src), getf(src + 1u), getf(src + 2u), getf(src + 3u));
+    vec4 up = vec4(getf(src + width), getf(src + width + 1u),
+                   getf(src + width + 2u), getf(src + width + 3u));
+    uvec4 bits = floatBitsToUint(vec4(silu_product(gate.x, up.x), silu_product(gate.y, up.y),
+                                     silu_product(gate.z, up.z), silu_product(gate.w, up.w)));
+#else
+    uvec4 bits = uvec4(pc.arena.w[src], pc.arena.w[src + 1u],
+                       pc.arena.w[src + 2u], pc.arena.w[src + 3u]);
+#endif
+    uvec4 magnitude = bits & uvec4(0x7fffffffu);
+    magnitudes[lane] = max(max(magnitude.x, magnitude.y), max(magnitude.z, magnitude.w));
+    barrier();
+
+    // Compare IEEE-754 bits so NaN cannot disappear in a floating-point max.
+    // Each lane folds the eight partials to avoid a separate broadcast barrier.
+    uint maximum = 0u;
+    for (uint i = 0u; i < ACTIVATION_CODE_WORDS; ++i) maximum = max(maximum, magnitudes[i]);
+    uint scale_bits = 0u;
+    ivec4 q = ivec4(0);
+    if (maximum >= 0x7f800000u) {
+        scale_bits = 0x7fc00000u;
+    } else if (maximum >= 0x047e0000u) { // 254 * 2^-126
+        // Rounded F32 MAX / 127 reconstructs to infinity. Cap the
+        // positive scale at the next lower F32 bit pattern, as on CPU.
+        scale_bits = min(floatBitsToUint(uintBitsToFloat(maximum) / 127.0), 0x7c010203u);
+        float scale = uintBitsToFloat(scale_bits);
+        q = ivec4(clamp(roundEven(uintBitsToFloat(bits) / scale), vec4(-127.0), vec4(127.0)));
+    } else if (maximum != 0u) {
+        // Round maximum / 127 in 2^-149 units. Use at least one unit
+        // so activations smaller than 64 units are represented exactly.
+        scale_bits = max(1u, (tiny_units(maximum) + 63u) / 127u);
+        uvec4 units = uvec4(tiny_units(magnitude.x), tiny_units(magnitude.y),
+                            tiny_units(magnitude.z), tiny_units(magnitude.w));
+        uvec4 scale = uvec4(scale_bits);
+        uvec4 whole = units / scale;
+        uvec4 remainder2 = (units - whole * scale) * 2u;
+        // Exact ties-to-even without a reciprocal of a tiny float.
+        uvec4 up = uvec4(greaterThan(remainder2, scale))
+                 | (uvec4(equal(remainder2, scale)) & whole & 1u);
+        q = ivec4(min(whole + up, uvec4(127u)));
+        q = mix(q, -q, notEqual(bits >> 31u, uvec4(0u)));
+    }
+
+    uint dst = activation_group_word(pc.a[5], width, token, group);
+    uvec4 code = uvec4(q) & uvec4(255u);
+    pc.arena.w[dst + lane] = code.x | (code.y << 8u) | (code.z << 16u) | (code.w << 24u);
+    if (lane == 0u) pc.arena.w[dst + ACTIVATION_SCALE_WORD] = scale_bits;
+    sums[lane] = q.x + q.y + q.z + q.w;
+    barrier();
+    if (lane < 2u) {
+        uint i = lane * 4u;
+        pc.arena.w[dst + ACTIVATION_SUM_WORD + lane] = uint(sums[i] + sums[i + 1u] + sums[i + 2u] + sums[i + 3u]);
+    }
+}

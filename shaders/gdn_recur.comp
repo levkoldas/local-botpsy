@@ -1,0 +1,221 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "gdn_rates.glsl"
+
+layout(local_size_x = 128) in;
+
+const uint HEADS = 16u;
+const uint DIM = 128u;
+const uint LINEAR = HEADS * DIM;
+const uint QKV_STRIDE = 3u * LINEAR;
+const uint AUX_STRIDE = LINEAR + 2u * HEADS;
+const uint ROWS = 8u;
+const uint LANES = 16u;
+const uint SLABS = DIM / ROWS;
+const uint QUERY_PARTS = ROWS * LANES;
+// Normalized keys have |k| <= 1 (up to rounding). Keep ample headroom
+// for all 128 terms and the value, even with an unfused dot product.
+const float RANGE_UP = 2.0 * float(DIM);
+const float RANGE_DOWN = 1.0 / RANGE_UP;
+const float F32_MID = uintBitsToFloat(0x7f000000u); // 2^127
+const float STATE_BOUND = F32_MID * RANGE_DOWN;
+const float VALUE_BOUND = F32_MID * 0.5;
+const uint F32_MAX_BITS = 0x7f7fffffu;
+
+shared float query[128];
+shared float key[128];
+shared vec2 rates;
+shared float values[8];
+shared uint scaled_lanes[ROWS];
+// Query writes can start while other lanes still read key partials.
+shared float dot_parts[2u * QUERY_PARTS];
+
+vec4 arena4(uvec4 p) {
+    return vec4(getf(p.x), getf(p.y), getf(p.z), getf(p.w));
+}
+
+void store4(uvec4 p, vec4 v) {
+    putf(p.x, v.x);
+    putf(p.y, v.y);
+    putf(p.z, v.z);
+    putf(p.w, v.w);
+}
+
+float quarter_sum(uint p) {
+    return (dot_parts[p] + dot_parts[p + 4u])
+         + (dot_parts[p + 8u] + dot_parts[p + 12u]);
+}
+
+// Fold the same tree in registers rather than publishing intermediate sums.
+float row_sum(uint p) {
+    float a = quarter_sum(p) + quarter_sum(p + 1u);
+    float b = quarter_sum(p + 2u) + quarter_sum(p + 3u);
+    return a + b;
+}
+
+vec2 mixed_row_sum(uint p, uint scaled) {
+    vec2 sums = vec2(0.0);
+    for (uint i = 0u; i < LANES; ++i) {
+        float part = dot_parts[p + i];
+        if ((scaled & (1u << i)) == 0u) sums.x += part;
+        else sums.y += part;
+    }
+    return sums;
+}
+
+float mixed_residual(float value, vec2 parts, inout bool unscaled) {
+    const float limit = VALUE_BOUND * RANGE_DOWN;
+    // The scaled and unscaled partials are separate terms. Add the two
+    // largest terms first so their cancellation can expose the smallest.
+    precise vec3 terms = unscaled ? vec3(value, -parts.x, -parts.y * RANGE_UP)
+                                  : vec3(value * RANGE_DOWN, -parts.x * RANGE_DOWN, -parts.y);
+    vec3 magnitude = abs(terms);
+    uint small = magnitude.z <= min(magnitude.x, magnitude.y) ? 2u
+               : magnitude.x <= magnitude.y ? 0u : 1u;
+    precise float major = (small == 0u ? terms.y : terms.x)
+                        + (small == 2u ? terms.y : terms.z);
+    if (!unscaled && max(abs(major), magnitude[small]) < limit) {
+        // After cancellation, restore before adding the small term. It
+        // may not have survived the temporary downscale as a normal F32.
+        float tail = small == 0u ? value : small == 1u ? -parts.x : -parts.y * RANGE_UP;
+        precise float restored = major * RANGE_UP + tail;
+        unscaled = true;
+        return restored;
+    }
+    precise float residual = major + terms[small];
+    return residual;
+}
+
+vec4 update_scaled(vec4 state, vec4 k, float delta) {
+    precise vec4 result = fma(vec4(delta), k, state * RANGE_DOWN) * RANGE_UP;
+    // With a finite delta, a zero key leaves the inherited state unchanged.
+    uvec4 magnitude = floatBitsToUint(k) & uvec4(0x7fffffffu);
+    return mix(result, state, equal(magnitude, uvec4(0u)));
+}
+
+void main() {
+    uint group = gl_WorkGroupID.x;
+    uint count = pc.a[1];
+    if (group >= HEADS * SLABS || count == 0u || !forward_active()) return;
+
+    uint head = group / SLABS;
+    uint lid = gl_LocalInvocationID.x;
+    uint local_row = lid / LANES;
+    uint lane = lid % LANES;
+    uint value = (group % SLABS) * ROWS + local_row;
+    uint base = head * DIM;
+    uvec4 lo = lane + uvec4(0u, LANES, 2u * LANES, 3u * LANES);
+    uvec4 hi = lo + 4u * LANES;
+    uint state = pc.a[9] + (base + value) * DIM;
+    // The cold append does not fill matrices. A nonempty chunk writes
+    // every element, so later chunks can load the inherited state as usual.
+    bool cold = position() == 0u;
+    vec4 state_lo = cold ? vec4(0.0) : arena4(state + lo);
+    vec4 state_hi = cold ? vec4(0.0) : arena4(state + hi);
+
+    // Keep each 128-key value row in registers across all chunk positions.
+    for (uint t = 0u; t < count; ++t) {
+        uint q = pc.a[3] + t * QKV_STRIDE + base;
+        query[lid] = getf(q + lid);
+        key[lid] = getf(q + LINEAR + lid);
+        if (lid == 0u) {
+            uint alpha = pc.a[4] + t * AUX_STRIDE + LINEAR + head;
+            rates = vec2(getf(alpha), getf(alpha + HEADS));
+        }
+        if (lid < ROWS) {
+            scaled_lanes[lid] = 0u;
+            uint first = (group % SLABS) * ROWS;
+            values[lid] = getf(q + 2u * LINEAR + first + lid);
+        }
+        barrier();
+
+        vec4 k_lo = vec4(key[lo.x], key[lo.y], key[lo.z], key[lo.w]);
+        vec4 k_hi = vec4(key[hi.x], key[hi.y], key[hi.z], key[hi.w]);
+        float decay = abs(rates.x);
+        precise vec4 inherited_lo = state_lo * decay;
+        precise vec4 inherited_hi = state_hi * decay;
+        if (rates.x < 0.0) {
+            inherited_lo = (inherited_lo * decay) * GDN_RATE_TAIL_UNSCALE;
+            inherited_hi = (inherited_hi * decay) * GDN_RATE_TAIL_UNSCALE;
+        }
+        state_lo = inherited_lo;
+        state_hi = inherited_hi;
+        if (any(greaterThanEqual(max(abs(state_lo), abs(state_hi)), vec4(STATE_BOUND)))) {
+            // A large state alone does not make its key product large.
+            // Recheck only exceptional lanes before scaling their other
+            // products down, where small normal terms could be lost.
+            precise vec4 products_lo = state_lo * k_lo;
+            precise vec4 products_hi = state_hi * k_hi;
+            if (any(greaterThanEqual(max(abs(products_lo), abs(products_hi)), vec4(STATE_BOUND)))) {
+                atomicOr(scaled_lanes[local_row], 1u << lane);
+                dot_parts[lid] = dot(state_lo * RANGE_DOWN, k_lo) + dot(state_hi * RANGE_DOWN, k_hi);
+            } else {
+                // Reuse the bounded products and keep the two half-dots
+                // separate so a small half survives cancellation in the other.
+                precise float partial = ((products_lo.x + products_lo.y) + (products_lo.z + products_lo.w))
+                                      + ((products_hi.x + products_hi.y) + (products_hi.z + products_hi.w));
+                dot_parts[lid] = partial;
+            }
+        } else {
+            dot_parts[lid] = dot(state_lo, k_lo) + dot(state_hi, k_hi);
+        }
+        barrier();
+        // The original barrier publishes both the partials and their scale
+        // tags. Only exceptional rows need to reconcile mixed lane scales.
+        uint p = local_row * LANES;
+        uint scaled = scaled_lanes[local_row];
+        float v = values[local_row];
+        float value_abs = abs(v);
+        float beta = rates.y;
+        float delta;
+        bool wide_delta = false;
+        if (scaled == 0u && value_abs < VALUE_BOUND) {
+            delta = gdn_beta_product(v - row_sum(p), beta, 1.0);
+        } else {
+            vec2 parts = scaled != 0u ? mixed_row_sum(p, scaled) : vec2(row_sum(p), 0.0);
+            // Unscaled lanes contribute at most about 2^126. If the
+            // restored scaled sum and the value each fit within that
+            // bound too, all sums fit without pushing tiny inputs below F32.
+            bool unscaled = value_abs < VALUE_BOUND && abs(parts.y) < VALUE_BOUND * RANGE_DOWN;
+            float residual = mixed_residual(v, parts, unscaled);
+            if (unscaled) {
+                delta = gdn_beta_product(residual, beta, 1.0);
+            } else if (abs(residual) < STATE_BOUND) {
+                // Restore a small residual before applying beta, so scaling
+                // down doesn't needlessly underflow the product.
+                delta = gdn_beta_product(residual * RANGE_UP, beta, 1.0);
+            } else if (beta < 0.0) {
+                delta = gdn_beta_product(residual, beta, RANGE_UP);
+            } else {
+                precise float scaled_delta = beta * residual;
+                uint mag = floatBitsToUint(scaled_delta) & 0x7fffffffu;
+                const uint limit = floatBitsToUint(uintBitsToFloat(F32_MAX_BITS) * RANGE_DOWN);
+                // Decide before widening the exponent. Nonfinite inputs
+                // are not eligible for the finite wide-state update.
+                wide_delta = mag >= limit && mag <= F32_MAX_BITS;
+                delta = wide_delta ? scaled_delta : scaled_delta * RANGE_UP;
+            }
+        }
+        if (wide_delta) {
+            state_lo = update_scaled(state_lo, k_lo, delta);
+            state_hi = update_scaled(state_hi, k_hi, delta);
+        } else {
+            state_lo = fma(vec4(delta), k_lo, state_lo);
+            state_hi = fma(vec4(delta), k_hi, state_hi);
+        }
+        vec4 q_lo = vec4(query[lo.x], query[lo.y], query[lo.z], query[lo.w]);
+        vec4 q_hi = vec4(query[hi.x], query[hi.y], query[hi.z], query[hi.w]);
+        dot_parts[QUERY_PARTS + lid] = dot(state_lo, q_lo) + dot(state_hi, q_hi);
+        // Order the scale-tag reads before the next token resets them.
+        barrier();
+        if (lane == 0u) {
+            putf(pc.a[10] + t * LINEAR + base + value, row_sum(QUERY_PARTS + lid));
+        }
+        // The next staging barrier orders the output-partial reads
+        // before their bank is overwritten.
+    }
+
+    store4(state + lo, state_lo);
+    store4(state + hi, state_hi);
+}

@@ -1,0 +1,344 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#define BOTPSY_NORM_QK
+#include "norm_reduce.glsl"
+#include "gdn_rates.glsl"
+
+layout(local_size_x = 128) in;
+
+const uint HEADS = 16u;
+const uint DIM = 128u;
+const uint LINEAR = HEADS * DIM;
+const uint QKV_STRIDE = 3u * LINEAR;
+const uint AUX_STRIDE = LINEAR + 2u * HEADS;
+const float MIN_NORMAL = uintBitsToFloat(0x00800000u);
+
+vec3 arena3(uvec3 p) {
+    return vec3(getf(p.x), getf(p.y), getf(p.z));
+}
+
+// A channel's four taps are contiguous, but the tensor address is only
+// guaranteed to be word-aligned.
+layout(buffer_reference, std430, buffer_reference_align=4) readonly buffer ConvTaps {
+    vec4 v[];
+};
+
+ConvTaps tap_storage(uint word_offset) {
+    uvec2 base = uvec2(pc.weights);
+    // Packed weights fit in a 32-bit byte span, but the address can cross
+    // a 4 GiB boundary. Carry into the high word without requiring int64.
+    uint low = base.x + 4u * word_offset;
+    return ConvTaps(uvec2(low, base.y + uint(low < base.x)));
+}
+
+void store3(uvec3 p, vec3 v) {
+    putf(p.x, v.x);
+    putf(p.y, v.y);
+    putf(p.z, v.z);
+}
+
+uvec3 history_slots(uint pos) {
+    uint oldest = pos % 3u;
+    uint middle = oldest == 2u ? 0u : oldest + 1u;
+    uint latest = oldest == 0u ? 2u : oldest - 1u;
+    return uvec3(oldest, middle, latest) * QKV_STRIDE;
+}
+
+uvec3 magnitudes(vec3 x) {
+    return floatBitsToUint(x) & uvec3(0x7fffffffu);
+}
+
+bvec3 has_subnormal(uvec3 a, uvec3 b, uvec3 c, uvec3 d) {
+    // Subtracting one turns zero into the largest unsigned value.
+    uvec3 first = min(min(a - 1u, b - 1u), min(c - 1u, d - 1u));
+    return lessThan(first, uvec3(0x007fffffu));
+}
+
+vec3 silu_qkv(vec3 x) {
+    bvec3 tail = lessThan(x, vec3(-87.0));
+    vec3 e = exp(mix(-abs(x), x * 0.5, tail));
+    vec3 regular = x * (mix(vec3(1.0), e, lessThan(x, vec3(0.0))) / (1.0 + e));
+    if (!any(tail)) return regular;
+    precise vec3 scaled = (x * e) * e;
+    return mix(regular, scaled, tail);
+}
+
+// Sum four exact binary32 products in units of 2^-298. Each product has
+// 48 significand bits and shifts by at most 506; four terms and a sign
+// fit in eighteen 32-bit words without requiring shaderInt64 or F64.
+float exact_convolution(vec4 w, vec4 x) {
+    uvec4 a = floatBitsToUint(w);
+    uvec4 b = floatBitsToUint(x);
+    uvec4 ea = (a >> 23u) & 255u;
+    uvec4 eb = (b >> 23u) & 255u;
+    if (any(equal(ea, uvec4(255u))) || any(equal(eb, uvec4(255u)))) {
+        return uintBitsToFloat(0x7fc00000u);
+    }
+    uvec4 ma = (a & 0x7fffffu) | mix(uvec4(0x800000u), uvec4(0u), equal(ea, uvec4(0u)));
+    uvec4 mb = (b & 0x7fffffu) | mix(uvec4(0x800000u), uvec4(0u), equal(eb, uvec4(0u)));
+    uvec4 hi, lo;
+    umulExtended(ma, mb, hi, lo);
+    if (all(equal(hi | lo, uvec4(0u)))) return 0.0;
+    uvec4 shift = max(ea, uvec4(1u)) + max(eb, uvec4(1u)) - 2u;
+    uvec4 first = shift >> 5u;
+    uvec4 left = shift & 31u;
+    uvec4 right = (32u - left) & 31u;
+    bvec4 aligned = equal(left, uvec4(0u));
+    uvec4 p0 = lo << left;
+    uvec4 p1 = (hi << left) | mix(lo >> right, uvec4(0u), aligned);
+    uvec4 p2 = mix(hi >> right, uvec4(0u), aligned);
+    uvec4 sign = (a ^ b) >> 31u;
+
+    uint words[18];
+    int carry = 0;
+    for (uint limb = 0u; limb < 18u; ++limb) {
+        // Start with the previous limb's signed carry, preserving its borrow.
+        uint word = uint(carry);
+        carry = carry < 0 ? -1 : 0;
+        uvec4 r = uvec4(limb) - first;
+        uvec4 part = mix(uvec4(0u), p0, equal(r, uvec4(0u)))
+                   | mix(uvec4(0u), p1, equal(r, uvec4(1u)))
+                   | mix(uvec4(0u), p2, equal(r, uvec4(2u)));
+        for (uint i = 0u; i < 4u; ++i) {
+            uint c;
+            if (sign[i] == 0u) {
+                word = uaddCarry(word, part[i], c);
+                carry += int(c);
+            } else {
+                word = usubBorrow(word, part[i], c);
+                carry -= int(c);
+            }
+        }
+        words[limb] = word;
+    }
+    bool negative = carry < 0;
+    if (negative) {
+        uint c = 1u;
+        for (uint i = 0u; i < 18u; ++i) {
+            uint next;
+            words[i] = uaddCarry(~words[i], c, next);
+            c = next;
+        }
+    }
+    int top = 17;
+    while (top >= 0) {
+        if (words[top] != 0u) break;
+        --top;
+    }
+    if (top < 0) return 0.0;
+    int bit = 32 * top + findMSB(words[top]);
+    // Clamp a finite negative overflow before SiLU; its activation is
+    // still -0. Positive overflow remains nonfinite.
+    uint overflow = negative ? 0x7f7fffffu : 0x7f800000u;
+    uint sign_bit = negative ? 0x80000000u : 0u;
+    if (bit >= 426) return uintBitsToFloat(overflow | sign_bit);
+
+    // Round to nearest even: a subnormal's least bit is 2^-149, and a
+    // normal keeps 24 bits. The retained leading bit also carries into
+    // the biased exponent, including after rounding across a boundary.
+    uint drop = uint(max(149, bit - 23));
+    uint limb = drop >> 5u;
+    uint offset = drop & 31u;
+    uint mantissa = words[limb] >> offset;
+    if (offset != 0u) mantissa |= words[limb + 1u] << (32u - offset);
+    uint rounding = drop - 1u;
+    uint rword = rounding >> 5u;
+    uint rbit = 1u << (rounding & 31u);
+    if ((words[rword] & rbit) != 0u) {
+        uint sticky = (mantissa & 1u) | (words[rword] & (rbit - 1u));
+        for (uint i = 0u; i < rword; ++i) sticky |= words[i];
+        mantissa += uint(sticky != 0u);
+    }
+    uint bits = (uint(max(0, bit - 172)) << 23u) + mantissa;
+    return uintBitsToFloat(min(bits, overflow) | sign_bit);
+}
+
+float gdn_softplus(float x) {
+    float e = exp(-abs(x));
+    float u = 1.0 + e;
+    // Correct for rounding in 1 + e, including the tail where it rounds to 1.
+    return max(x, 0.0) + (u == 1.0 ? e : log(u) * (e / (u - 1.0)));
+}
+
+float gdn_log_decay(vec2 a, float alpha, float bias) {
+    float x = alpha + bias;
+    if (x >= NORM_LIMIT && alpha <= NORM_LIMIT && bias <= NORM_LIMIT) {
+        // At this magnitude softplus is linear. Halve the inputs before
+        // summing and multiply by the coefficient before restoring the scale.
+        precise float half_sum = alpha * 0.5 + bias * 0.5;
+        precise float log_decay = (a.x * half_sum) * (2.0 * a.y);
+        return log_decay;
+    }
+    if (x < -80.0 && abs(a.x) >= 1.0) {
+        // Softplus is exp(x) to F32 precision here. Move 2^126 from the
+        // coefficient into the exponent and split that exponent in half,
+        // keeping intermediates normal whenever the final log decay is normal.
+        const float min_normal = uintBitsToFloat(0x00800000u);
+        float half_exp = exp((x + 87.3365447505531) * 0.5); // 126 * ln(2)
+        precise float scale = a.x * min_normal;
+        return times_square(scale, half_exp);
+    }
+    precise float log_decay = (a.x * gdn_softplus(x)) * a.y;
+    return log_decay;
+}
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint count = pc.a[1];
+    if (head >= HEADS || count == 0u || !forward_active()) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uvec3 channels = head * DIM + lane + uvec3(0u, LINEAR, 2u * LINEAR);
+    // Three contiguous planes form a ring; the start position selects its
+    // oldest plane. No additional state has to be saved for warm replay.
+    uvec3 hist = pc.a[5] + channels;
+    uint start = position();
+    uvec3 slots = history_slots(start);
+    ConvTaps taps = tap_storage(pc.a[6]);
+
+    // Each lane owns its history and keeps the three raw inputs across the chunk.
+    vec3 h0 = vec3(0.0);
+    vec3 h1 = vec3(0.0);
+    vec3 h2 = vec3(0.0);
+    if (start >= 3u) {
+        h0 = arena3(hist + slots.x);
+        h1 = arena3(hist + slots.y);
+        h2 = arena3(hist + slots.z);
+    } else {
+        // Positions before the start of the sequence are zero padding.
+        if (start >= 2u) h1 = arena3(hist + slots.y);
+        if (start >= 1u) h2 = arena3(hist + slots.z);
+    }
+    vec4 qtap = taps.v[channels.x];
+    vec4 ktap = taps.v[channels.y];
+    vec4 vtap = taps.v[channels.z];
+    vec3 w0 = vec3(qtap.x, ktap.x, vtap.x);
+    vec3 w1 = vec3(qtap.y, ktap.y, vtap.y);
+    vec3 w2 = vec3(qtap.z, ktap.z, vtap.z);
+    vec3 w3 = vec3(qtap.w, ktap.w, vtap.w);
+    // Bound each product below 2^125 (and any partial sum near at most
+    // 2^127), even if the device evaluates Fma as separate mul and add.
+    // A tap with biased exponent e has magnitude < 2^max(0, e-126).
+    // So the strict input bound has biased exponent 125 + 127 - max(0, e-126).
+    uvec3 m0 = magnitudes(w0), m1 = magnitudes(w1);
+    uvec3 m2 = magnitudes(w2), m3 = magnitudes(w3);
+    uvec3 tap_max = max(max(m0, m1), max(m2, m3));
+    uvec3 exponent = tap_max >> 23u;
+    uvec3 safe = mix((uvec3(378u) - max(exponent, uvec3(126u))) << 23u,
+                     uvec3(0u), equal(exponent, uvec3(255u)));
+    // A subnormal tap can make a normal product before another term
+    // hides the loss. Fold that condition into the per-channel threshold;
+    // a zero input set still needs a retry only for nonfinite taps.
+    safe = min(safe, mix(uvec3(0xffffffffu), uvec3(1u), has_subnormal(m0, m1, m2, m3)));
+    vec2 ssm_a = vec2(0.0, 1.0);
+    float dt_bias = 0.0;
+    if (lane == 0u) {
+        uint bits = pc.weights.w[pc.a[7] + head];
+        uint magnitude = bits & 0x7fffffffu;
+        // Decode once per head. Even the largest boosted subnormal is
+        // below one, so only unboosted coefficients use the negative tail.
+        if (magnitude - 1u < 0x007fffffu) {
+            ssm_a = vec2(scale_f32_up_24(bits), 1.0 / F32_UP_24);
+        } else {
+            ssm_a.x = uintBitsToFloat(bits);
+        }
+        dt_bias = weightf(pc.a[8] + head);
+    }
+
+    for (uint t = 0u; t < count; ++t) {
+        uvec3 qkv = pc.a[3] + t * QKV_STRIDE + channels;
+        vec3 current = arena3(qkv);
+        vec3 preactivation = fma(current, w3, fma(h2, w2, fma(h1, w1, h0 * w0)));
+        uvec3 p0 = magnitudes(h0), p1 = magnitudes(h1);
+        uvec3 p2 = magnitudes(h2), p3 = magnitudes(current);
+        uvec3 input_max = max(max(p0, p1), max(p2, p3));
+        // Normal operands can still form a subnormal product or partial
+        // sum. The direct loss from flushing seven unfused intermediates
+        // is less than 7 * MIN_NORMAL, below half an ULP for results
+        // strictly above 2^-99. Cover the binade boundary too.
+        const uint tiny_limit = 0x0e000000u; // 2^-99
+        uvec3 tiny = uvec3(lessThanEqual(magnitudes(preactivation), uvec3(tiny_limit)));
+        uvec3 populated = uvec3(notEqual(min(input_max, tap_max), uvec3(0u)));
+        // The same loss is possible in a tiny input paired with a large tap.
+        uvec3 subnormal = uvec3(has_subnormal(p0, p1, p2, p3));
+        uvec3 retry_conv = uvec3(greaterThanEqual(input_max, safe)) | ((tiny | subnormal) & populated);
+        if (any(notEqual(retry_conv, uvec3(0u)))) {
+            for (uint c = 0u; c < 3u; ++c) {
+                if (retry_conv[c] != 0u) {
+                    preactivation[c] = exact_convolution(vec4(w0[c], w1[c], w2[c], w3[c]),
+                                                         vec4(h0[c], h1[c], h2[c], current[c]));
+                }
+            }
+        }
+        h0 = h1;
+        h1 = h2;
+        h2 = current;
+        vec3 x = silu_qkv(preactivation);
+
+        const vec2 gain = vec2(0.08838834764831845, 1.0); // 1/sqrt(128) for Q.
+        reduce_norm_squares(x.xy * x.xy, lane);
+        vec2 total = norm_total();
+        // The total is shared by all lanes, including an overflow saturated to MAX.
+        bvec2 retry = greaterThanEqual(total, vec2(NORM_LIMIT));
+        vec2 scale = inversesqrt(total + vec2(1e-6)) * gain;
+        if (lane == 0u) {
+            uint alpha = pc.a[4] + t * AUX_STRIDE + LINEAR + head;
+            uint beta = alpha + HEADS;
+            float g = gdn_log_decay(ssm_a, getf(alpha), dt_bias);
+#ifdef BOTPSY_GDN_LOG_DECAY
+            putf(alpha, g);
+#else
+            putf(alpha, encode_gdn_decay(g));
+#endif
+            putf(beta, encode_gdn_beta(getf(beta)));
+        }
+        if (any(retry)) {
+            // Retry only the overflowing channel. Its epsilon is negligible;
+            // the other channel keeps its original scale, even for a zero row.
+            vec2 small = mix(vec2(1.0), x.xy * NORM_DOWN, retry);
+            reduce_norm_squares(small * small, lane);
+            vec2 scaled_inverse = inversesqrt(norm_total()) * gain;
+            x.xy = mix(x.xy, x.xy * scaled_inverse, retry);
+            scale = mix(scale, vec2(NORM_DOWN), retry);
+        }
+        precise vec2 normalized = x.xy * scale;
+        // If L2 grows a subnormal SiLU result, fold the scale into the
+        // activation before it can flush. Its square cannot affect the
+        // reduction, and an overflowing norm always shrinks these values.
+        if (any(greaterThan(scale, vec2(1.0)))) {
+            for (uint c = 0u; c < 2u; ++c) {
+                if (scale[c] > 1.0 && abs(x[c]) < MIN_NORMAL
+                    && (floatBitsToUint(preactivation[c]) & 0x7fffffffu) != 0u) {
+                    normalized[c] = silu_product(preactivation[c], scale[c]);
+                }
+            }
+        }
+        putf(qkv.x, normalized.x);
+        putf(qkv.y, normalized.y);
+        uint value_bits = floatBitsToUint(x.z);
+        uint gate_bits = floatBitsToUint(preactivation.z);
+        uint magnitude = gate_bits & 0x7fffffffu;
+        if (magnitude - 1u < 0x00ffffffu) { // 0 < |gate| < 2 * MIN_NORMAL
+            // Sigmoid rounds to 0.5. These bits count units of 2^-149,
+            // including the first normal binade. Round the half to even
+            // and store its bits without a flushing floating-point multiply.
+            uint half_units = (magnitude >> 1u) + uint((magnitude & 3u) == 3u);
+            value_bits = (gate_bits & 0x80000000u) | half_units;
+        }
+        pc.arena.w[qkv.z] = value_bits;
+    }
+
+    // In a short chunk only the overwritten input slots are dirty.
+    if (count == 1u) {
+        store3(hist + slots.x, h2);
+    } else if (count == 2u) {
+        store3(hist + slots.x, h1);
+        store3(hist + slots.y, h2);
+    } else {
+        slots = history_slots(start + count);
+        store3(hist + slots.x, h0);
+        store3(hist + slots.y, h1);
+        store3(hist + slots.z, h2);
+    }
+}

@@ -1,0 +1,93 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "norm_reduce.glsl"
+
+layout(local_size_x = 128) in;
+
+const uint HEADS = 16u;
+const uint DIM = 128u;
+const uint LINEAR = HEADS * DIM;
+const uint AUX_STRIDE = LINEAR + 2u * HEADS;
+
+float gate_range_edge(uint y_bits, uint w_bits, float z, float scale, bool split_scale) {
+    uint z_bits = floatBitsToUint(z);
+    uint zm = z_bits & 0x7fffffffu;
+    uint sign_bit = (y_bits ^ w_bits ^ z_bits) & 0x80000000u;
+    // Even the largest weighted component is below 2^132 (sqrt(128)
+    // times MAX, with ample rounding margin). This tail rounds to zero.
+    if (zm == 0u || z <= -210.0) return uintBitsToFloat(sign_bit);
+
+    int power, gate_power;
+    float product = rms_gain_fraction(y_bits, w_bits, scale, split_scale, power);
+    float gate;
+    if (z < -87.0) {
+        // Keep the tail exponential normal and add its exponent four times.
+        int exp_power;
+        float fraction = frexp(exp(z * 0.25), exp_power);
+        precise float square = fraction * fraction;
+        float z_fraction = frexp(z, gate_power);
+        precise float tail = (z_fraction * square) * square;
+        gate = tail;
+        gate_power += 4 * exp_power;
+    } else if (zm < 0x01000000u) {
+        // Sigmoid rounds to one half, possibly on a subnormal input.
+        gate = frexp(scale_f32_up_24(z_bits) * 0.5, gate_power);
+        gate_power -= 24;
+    } else {
+        gate = frexp(silu(z), gate_power);
+    }
+    int fraction_power;
+    precise float combined = product * gate;
+    float fraction = frexp(combined, fraction_power);
+    power += gate_power + fraction_power;
+    if (power > 128) return uintBitsToFloat(sign_bit | 0x7f800000u);
+    if (power >= -125) return ldexp(fraction, power);
+    if (power < -149) return uintBitsToFloat(sign_bit);
+    // Restore subnormal results as integer units of 2^-149, not an FP
+    // multiplication that the device could flush before the arena store.
+    uint units = uint(roundEven(ldexp(abs(fraction), power + 149)));
+    return uintBitsToFloat(sign_bit | units);
+}
+
+float gated_gain(float y, float scale, bool split_scale, float w, float z) {
+    float weighted = rms_gain(y, scale, split_scale, w);
+    uint magnitude = floatBitsToUint(weighted) & 0x7fffffffu;
+    const uint min_normal = floatBitsToUint(NORM_MIN_NORMAL);
+    const uint max_finite = floatBitsToUint(NORM_LIMIT);
+    // Include MAX: overflow can saturate under rounding toward zero.
+    if (magnitude - min_normal >= max_finite - min_normal) {
+        uint y_bits = floatBitsToUint(y);
+        uint w_bits = floatBitsToUint(w);
+        uint ym = y_bits & 0x7fffffffu;
+        uint wm = w_bits & 0x7fffffffu;
+        uint zm = floatBitsToUint(z) & 0x7fffffffu;
+        if (ym - 1u < max_finite && wm - 1u < max_finite && zm <= max_finite
+            && scale > 0.0 && !isinf(scale)) {
+            return gate_range_edge(y_bits, w_bits, z, scale, split_scale);
+        }
+    }
+    return silu_product(z, weighted);
+}
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (head >= HEADS || t >= pc.a[1] || !forward_active()) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint element = head * DIM + lane;
+    uint output_word = pc.a[10] + t * LINEAR + element;
+    float y = getf(output_word);
+    float z = getf(pc.a[4] + t * AUX_STRIDE + element);
+    float w = weightf(pc.a[11] + lane);
+
+    const float reciprocal_width = 1.0 / float(DIM);
+    float scale = reduce_rms_inverse(y * y, lane, reciprocal_width, 1e-6);
+    bool split_scale = scale == 0.0;
+    if (split_scale) {
+        float small = y * NORM_DOWN;
+        scale = reduce_rms_inverse(small * small, lane, reciprocal_width, 0.0);
+    }
+    putf(output_word, gated_gain(y, scale, split_scale, w, z));
+}

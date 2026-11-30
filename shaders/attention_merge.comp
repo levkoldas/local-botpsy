@@ -1,0 +1,129 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "attention_split.glsl"
+#include "attention_io.glsl"
+#include "attention_weights.glsl"
+
+layout(local_size_x = 128) in;
+
+// Match LONG_SPLIT_TILES in record.rs.
+const uint MAX_SPLITS = 32u;
+const uint STRIPES = MAX_SPLITS / 4u;
+const uint TILE_STRIDE = 8u * 258u;
+shared vec4 reduction[MAX_SPLITS / 4u];
+shared vec4 peak_groups[STRIPES / 4u];
+shared float scales[MAX_SPLITS];
+
+float group_peak() {
+    vec4 pair = max(peak_groups[0], peak_groups[1]);
+    return max(max(pair.x, pair.z), max(pair.y, pair.w));
+}
+
+float group_mass() {
+    vec4 first = reduction[0], second = reduction[1];
+    float a = (first.x + first.z) + (second.x + second.z);
+    float b = (first.y + first.w) + (second.y + second.w);
+    return a + b;
+}
+
+void main() {
+    uint token = pc.a[2];
+    uint head = gl_WorkGroupID.x;
+    uint tiles = pc.a[10];
+    if (!forward_active() || token >= pc.a[1] || pc.a[1] - token != 1u
+        || head >= 8u || tiles <= 1u) return;
+    uint prefix = position() + token + 1u;
+    tiles = attention_splits(prefix);
+    if (tiles <= 1u) return;
+
+    uint base = pc.a[9] + head * 258u;
+    uint lane = gl_LocalInvocationID.x;
+    uint dim = lane * 2u;
+    uint dst = pc.a[8] + (token * 8u + head) * 256u + dim;
+    const float invalid = uintBitsToFloat(0x7fc00000u);
+    const float empty = uintBitsToFloat(0xff800000u);
+    // One lane per split, with peak and mass in one word-aligned pair.
+    float peak = empty;
+    float mass = 0.0;
+    if (lane < tiles) {
+        vec2 metadata = arena_pairs(base).v[lane * (TILE_STRIDE / 2u)];
+        mass = metadata.y;
+        if (mass != 0.0) {
+            peak = metadata.x;
+            // A bad tile cannot be rescued by another tile's peak or mass.
+            if (!(mass > 0.0) || isinf(mass) || isnan(peak) || isinf(peak)) peak = -empty;
+        }
+    }
+    uint stripe = lane >> 2u;
+    uint component = lane & 3u;
+    bool wide = tiles > STRIPES;
+    if (wide) {
+        if (lane < MAX_SPLITS) reduction[stripe][component] = peak;
+        barrier();
+        if (lane < STRIPES / 4u) {
+            peak_groups[lane] = max(max(reduction[lane], reduction[lane + 2u]),
+                                    max(reduction[lane + 4u], reduction[lane + 6u]));
+        }
+    } else if (lane < STRIPES) {
+        peak_groups[stripe][component] = peak;
+    }
+    barrier();
+
+    if (lane < (wide ? MAX_SPLITS : STRIPES)) {
+        float weighted = 0.0;
+        if (lane < tiles) {
+            float maximum = group_peak();
+            // Infinity denotes either an invalid split or an entirely empty query.
+            bool live = mass != 0.0 && !isinf(maximum);
+            float scale = live ? attention_weight_code(peak - maximum) : 0.0;
+            scales[lane] = live ? scale : -1.0; // Reserved for empty tiles.
+            if (scale > 0.0) weighted = fma(mass, scale, 0.0);
+        }
+        reduction[stripe][component] = weighted;
+    }
+    barrier();
+    if (wide) {
+        if (lane < STRIPES / 4u) {
+            reduction[lane] = (reduction[lane] + reduction[lane + 2u])
+                            + (reduction[lane + 4u] + reduction[lane + 6u]);
+        }
+        barrier();
+    }
+    float denominator = group_mass();
+    AttentionPairs output_pairs = arena_pairs(dst);
+    if (!(denominator > 0.0) || isinf(denominator)) {
+        output_pairs.v[0] = vec2(invalid);
+        return;
+    }
+    vec2 acc = vec2(0.0);
+    uvec2 underflow_magnitude = uvec2(0u);
+    AttentionPairs tuples = arena_pairs(base + 2u + dim);
+    for (uint tile = 0u; tile < tiles; ++tile) {
+        float scale = scales[tile];
+        if (scale == -1.0) continue;
+        vec2 value = tuples.v[tile * (TILE_STRIDE / 2u)];
+        if (scale > 0.0) {
+            acc = fma(value, vec2(scale), acc);
+        } else {
+            // A tiny live weight cannot hide an invalid value. Check the
+            // original bits even when the encoded root has rounded to zero.
+            uvec2 bits = floatBitsToUint(value);
+            underflow_magnitude = max(underflow_magnitude, bits & uvec2(0x7fffffffu));
+            if (scale < 0.0) {
+                vec2 root = vec2(-scale);
+                precise vec2 partial = value * root;
+                acc = fma(partial, root, acc);
+            }
+        }
+    }
+    uint gate = pc.a[3] + (token * 8u + head) * 512u + 256u + dim;
+    // Cancel the boost only on the denominator. Both routes round the
+    // gated numerator back to the original range when storing the result.
+    vec2 normalized = acc / (denominator * ATTENTION_MASS_UNBOOST);
+    vec2 gates = arena_pairs(gate).v[0];
+    vec2 output_pair = attention_gate_output(vec4(normalized, 0.0, 0.0), vec4(gates, 0.0, 0.0)).xy;
+    output_pair = mix(output_pair, vec2(invalid),
+        greaterThanEqual(underflow_magnitude, uvec2(0x7f800000u)));
+    output_pairs.v[0] = output_pair;
+}

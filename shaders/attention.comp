@@ -1,0 +1,317 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "attention_split.glsl"
+#include "attention_io.glsl"
+#include "attention_weights.glsl"
+
+layout(local_size_x = 128) in;
+
+// Four Q heads share each K/V load. A vec4 carries one component for each head.
+// Prefill uses four query rows and four positions per iteration; decode uses
+// one query row and eight positions. The shared allocations total 12672 bytes.
+shared vec4 reductions[512];
+shared uvec2 kv_tile[512];
+shared vec4 weights[16];
+shared vec4 old_scale[4];
+shared vec4 inverse_normalizer[4];
+
+// Decode only uses slots 0–135 for dot products. The upper half keeps the
+// query alive across key tiles; prefill uses all 512 slots for dot products.
+const uint DECODE_QUERY_LO = 256u;
+const uint DECODE_QUERY_HI = DECODE_QUERY_LO + 128u;
+
+// Folding 2^-24 into Q leaves even the absolute sum of 256 F32 * F16
+// products below F32 MAX. Restore the attention scale only for deltas
+// and split metadata, not for every partial dot.
+const float QUERY_SCALE = 1.0 / 16777216.0;
+const float SCORE_SCALE = (1.0 / 16.0) / QUERY_SCALE;
+
+vec4 query_channels(uint base, uint dim) {
+    return vec4(getf(base + dim), getf(base + 512u + dim),
+                getf(base + 1024u + dim), getf(base + 1536u + dim)) * QUERY_SCALE;
+}
+
+void write_gated(uint token, uint head, uint lane, vec4 lo, vec4 hi) {
+    uint dim = 2u * lane;
+    uint gate = pc.a[3] + (token * 8u + head) * 512u + 256u + dim;
+    uint dst = pc.a[8] + (token * 8u + head) * 256u + dim;
+    AttentionPairs gates = arena_pairs(gate);
+    vec2 a = gates.v[0];
+    vec2 b = gates.v[256];
+    vec2 c = gates.v[512];
+    vec2 d = gates.v[768];
+    lo = attention_gate_output(lo, vec4(a.x, b.x, c.x, d.x));
+    hi = attention_gate_output(hi, vec4(a.y, b.y, c.y, d.y));
+    AttentionPairs out_pairs = arena_pairs(dst);
+    out_pairs.v[0] = vec2(lo.x, hi.x);
+    out_pairs.v[128] = vec2(lo.y, hi.y);
+    out_pairs.v[256] = vec2(lo.z, hi.z);
+    out_pairs.v[384] = vec2(lo.w, hi.w);
+}
+
+void rescale_attention_value(inout vec4 lo, inout vec4 hi, vec4 weight) {
+    if (all(equal(floatBitsToUint(weight), uvec4(0x3f800000u)))) return;
+    bvec4 tail = lessThan(weight, vec4(0.0));
+    if (any(tail)) {
+        weight = abs(weight);
+        vec4 root = mix(vec4(1.0), weight, tail);
+        precise vec4 a = (lo * root) * weight;
+        precise vec4 b = (hi * root) * weight;
+        lo = a;
+        hi = b;
+    } else {
+        lo *= weight;
+        hi *= weight;
+    }
+}
+
+// Row weights carry the same scale as the online sums. Shift the exponent
+// only where the original exp(gap) could flush.
+const float MASS_SHIFT = float(ATTENTION_BOOST_BITS) * 0.6931471805599453;
+
+vec4 boosted_weight(vec4 gap) {
+    bvec4 tail = lessThan(gap, vec4(ATTENTION_WEIGHT_TAIL));
+    return exp(gap + mix(vec4(0.0), vec4(MASS_SHIFT), tail)) *
+           mix(vec4(ATTENTION_MASS_BOOST), vec4(1.0), tail);
+}
+
+vec4 attention_weight(vec4 score, vec4 peak) {
+    // Reject invalid inputs and scores outside F32 after scaling. Compare
+    // before restoring the scale so saturating overflow cannot hide them.
+    const float limit = uintBitsToFloat(0x7f7fffffu) / SCORE_SCALE;
+    bvec4 finite = lessThanEqual(abs(score), vec4(limit));
+    return mix(vec4(uintBitsToFloat(0x7fc00000u)),
+               boosted_weight((score - peak) * SCORE_SCALE), finite);
+}
+
+vec4 sum4(vec4 a, vec4 b, vec4 c, vec4 d) {
+    return (a + b) + (c + d);
+}
+
+void prefill(uint first, uint last, uint head, uint cache_head, Words keys, Words values) {
+    uint lane = gl_LocalInvocationID.x;
+    uint slot = lane >> 5u;
+    uint channel = lane & 31u;
+    uint token = first + slot;
+    // Padded query slots still stage shared K/V and reach every barrier,
+    // but never read a query row or evaluate its dot products.
+    bool live = token <= last;
+    uint pos = position() + token;
+    uint prefix = position() + last + 1u;
+    uint query = pc.a[3] + (token * 8u + head) * 512u;
+    vec4 qlo[4];
+    vec4 qhi[4];
+    vec4 alo[4];
+    vec4 ahi[4];
+    if (live) {
+        for (uint k = 0u; k < 4u; ++k) {
+            uint dim = 2u * (channel + k * 32u);
+            qlo[k] = query_channels(query, dim);
+            qhi[k] = query_channels(query, dim + 1u);
+            alo[k] = vec4(0.0);
+            ahi[k] = vec4(0.0);
+        }
+    }
+
+    vec4 maximum = vec4(uintBitsToFloat(0xff800000u));
+    vec4 denominator = vec4(0.0);
+    for (uint begin = 0u;; begin += 4u) {
+        uint remaining = prefix - begin;
+        uint rows = min(4u, remaining);
+        bool last_tile = remaining <= 4u;
+        uint causal_rows = live && begin <= pos ? min(rows, pos + 1u - begin) : 0u;
+        uint src = cache_head + begin * 128u;
+        for (uint row = 0u; row < rows; ++row) {
+            uint offset = row * 128u + lane;
+            kv_tile[offset] = uvec2(keys.w[pc.a[4] + src + offset],
+                                    values.w[pc.a[5] + src + offset]);
+        }
+        barrier();
+        for (uint row = 0u; row < causal_rows; ++row) {
+            vec4 score = vec4(0.0);
+            for (uint k = 0u; k < 4u; ++k) {
+                vec2 key = unpackHalf2x16(kv_tile[row * 128u + channel + k * 32u].x);
+                score = fma(vec4(key.x), qlo[k], score);
+                score = fma(vec4(key.y), qhi[k], score);
+            }
+            reductions[row * 128u + lane] = score;
+        }
+        barrier();
+
+        if (channel < 8u) {
+            for (uint row = 0u; row < causal_rows; ++row) {
+                uint offset = row * 128u + lane;
+                reductions[offset] = sum4(reductions[offset], reductions[offset + 8u],
+                                          reductions[offset + 16u], reductions[offset + 24u]);
+            }
+        }
+        barrier();
+
+        if (channel == 0u && causal_rows != 0u) {
+            vec4 scores[4];
+            vec4 next = maximum;
+            for (uint row = 0u; row < causal_rows; ++row) {
+                uint offset = row * 128u + lane;
+                // Read the eight published partials once and complete the
+                // original even/odd tree without an intermediate barrier.
+                vec4 a = sum4(reductions[offset], reductions[offset + 2u],
+                              reductions[offset + 4u], reductions[offset + 6u]);
+                vec4 b = sum4(reductions[offset + 1u], reductions[offset + 3u],
+                              reductions[offset + 5u], reductions[offset + 7u]);
+                scores[row] = a + b;
+                next = max(next, scores[row]);
+            }
+            vec4 scale = attention_weight_code((maximum - next) * SCORE_SCALE);
+            old_scale[slot] = scale;
+            denominator *= attention_mass(scale);
+            for (uint row = 0u; row < causal_rows; ++row) {
+                vec4 weight = attention_weight(scores[row], next);
+                weights[slot * 4u + row] = weight;
+                denominator += weight;
+            }
+            maximum = next;
+        }
+        // Earlier queries may have no causal keys in the last tile but
+        // still need their denominator from the preceding tiles.
+        if (last_tile && live && channel == 0u) {
+            inverse_normalizer[slot] = vec4(ATTENTION_MASS_BOOST) / denominator;
+        }
+        barrier();
+        if (causal_rows != 0u) {
+            vec4 scale = old_scale[slot];
+            for (uint k = 0u; k < 4u; ++k) {
+                rescale_attention_value(alo[k], ahi[k], scale);
+                for (uint row = 0u; row < causal_rows; ++row) {
+                    vec2 value = unpackHalf2x16(kv_tile[row * 128u + channel + k * 32u].y);
+                    vec4 weight = weights[slot * 4u + row];
+                    alo[k] = fma(vec4(value.x), weight, alo[k]);
+                    ahi[k] = fma(vec4(value.y), weight, ahi[k]);
+                }
+            }
+        }
+        // Only a subsequent tile can overwrite the shared inputs.
+        if (last_tile) break;
+        barrier();
+    }
+
+    if (live) {
+        vec4 inv = inverse_normalizer[slot];
+        for (uint k = 0u; k < 4u; ++k) {
+            write_gated(token, head, channel + k * 32u, alo[k] * inv, ahi[k] * inv);
+        }
+    }
+}
+
+void decode(uint token, uint head, uint cache_head, uint prefix, uint tiles, uint tile, Words keys, Words values) {
+    uint lane = gl_LocalInvocationID.x;
+    uint dim = 2u * lane;
+    uint key_row = lane >> 4u;
+    uint channel = lane & 15u;
+    // Divide the actual prefix into contiguous intervals aligned to eight rows.
+    uint span = (((prefix + 7u) / 8u + tiles - 1u) / tiles) * 8u;
+    uint begin = tile * span;
+    uint limit = min(prefix, begin + span);
+    vec4 maximum = vec4(uintBitsToFloat(0xff800000u));
+    vec4 denominator = vec4(0.0);
+    vec4 alo = vec4(0.0);
+    vec4 ahi = vec4(0.0);
+
+    if (begin < limit) {
+        uint query = pc.a[3] + (token * 8u + head) * 512u;
+        reductions[DECODE_QUERY_LO + lane] = query_channels(query, dim);
+        reductions[DECODE_QUERY_HI + lane] = query_channels(query, dim + 1u);
+        barrier();
+    }
+    for (uint pos = begin; pos < limit; pos += 8u) {
+        uint rows = min(8u, limit - pos);
+        if (key_row < rows) {
+            uint src = pc.a[4] + cache_head + (pos + key_row) * 128u;
+            vec4 score = vec4(0.0);
+            for (uint k = channel; k < 128u; k += 16u) {
+                vec2 key = unpackHalf2x16(keys.w[src + k]);
+                score = fma(vec4(key.x), reductions[DECODE_QUERY_LO + k], score);
+                score = fma(vec4(key.y), reductions[DECODE_QUERY_HI + k], score);
+            }
+            reductions[lane] = score;
+        }
+        barrier();
+        if (lane < rows) {
+            // One invocation per key reduces its 16 published partials.
+            // Keep both levels of the original sum tree in registers.
+            uint src = lane * 16u;
+            vec4 a = sum4(reductions[src], reductions[src + 4u], reductions[src + 8u], reductions[src + 12u]);
+            vec4 b = sum4(reductions[src + 1u], reductions[src + 5u], reductions[src + 9u], reductions[src + 13u]);
+            vec4 c = sum4(reductions[src + 2u], reductions[src + 6u], reductions[src + 10u], reductions[src + 14u]);
+            vec4 d = sum4(reductions[src + 3u], reductions[src + 7u], reductions[src + 11u], reductions[src + 15u]);
+            reductions[128u + lane] = sum4(a, b, c, d);
+        }
+        barrier();
+        if (lane < rows) {
+            // Each of the eight weight lanes computes the same new maximum.
+            vec4 next = maximum;
+            for (uint row = 0u; row < rows; ++row) next = max(next, reductions[128u + row]);
+            if (lane == 0u) old_scale[0] = attention_weight_code((maximum - next) * SCORE_SCALE);
+            weights[lane] = attention_weight(reductions[128u + lane], next);
+            maximum = next;
+        }
+        barrier();
+
+        vec4 scale = old_scale[0];
+        rescale_attention_value(alo, ahi, scale);
+        if (lane == 0u) denominator *= attention_mass(scale);
+        for (uint row = 0u; row < rows; ++row) {
+            uint src = pc.a[5] + cache_head + (pos + row) * 128u + lane;
+            vec2 value = unpackHalf2x16(values.w[src]);
+            vec4 weight = weights[row];
+            alo = fma(vec4(value.x), weight, alo);
+            ahi = fma(vec4(value.y), weight, ahi);
+            if (lane == 0u) denominator += weight;
+        }
+    }
+
+    if (tiles == 1u) {
+        if (lane == 0u) inverse_normalizer[0] = vec4(ATTENTION_MASS_BOOST) / denominator;
+        barrier();
+        vec4 inv = inverse_normalizer[0];
+        write_gated(token, head, lane, alo * inv, ahi * inv);
+    } else {
+        // An empty tile publishes the online reduction identity (-inf, 0, 0).
+        // Keep both sums boosted for the merge. An unboosted subtotal
+        // can flush even if the final output is representable.
+        uint dst = pc.a[9] + (tile * 8u + head) * 258u;
+        for (uint h = 0u; h < 4u; ++h, dst += 258u) {
+            if (lane == 0u) {
+                putf(dst, maximum[h] * SCORE_SCALE);
+                putf(dst + 1u, denominator[h]);
+            }
+            putf(dst + 2u + dim, alo[h]);
+            putf(dst + 3u + dim, ahi[h]);
+        }
+    }
+}
+
+void main() {
+    uint first = pc.a[2];
+    uint count = pc.a[1];
+    uint tiles = pc.a[10];
+    uint kv_head = gl_WorkGroupID.x;
+    uint tile = gl_WorkGroupID.z;
+    if (!forward_active() || first >= count || kv_head >= 2u || tile >= tiles) return;
+
+    bool prefill_mode = pc.a[0] == 0u;
+    uint rows = count - first;
+    bool query_tile = prefill_mode && rows > 1u;
+    uint token = first + gl_WorkGroupID.y * (query_tile ? 4u : 1u);
+    if (token >= count || (tiles > 1u && rows != 1u)) return;
+
+    uint prefix = position() + token + 1u;
+    tiles = attention_splits(prefix);
+    if (tile >= tiles) return;
+    uint cache_head = kv_head * pc.control.w[9] * 128u;
+    uint head = kv_head * 4u;
+    Words keys = cache_buffer(11u);
+    Words values = cache_buffer(13u);
+    if (query_tile) prefill(token, min(token + 3u, count - 1u), head, cache_head, keys, values);
+    else decode(token, head, cache_head, prefix, tiles, tile, keys, values);
+}

@@ -1,0 +1,61 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "quant.glsl"
+#include "tied_q6.glsl"
+
+layout(local_size_x = 32) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer EmbeddingOutput {
+    vec4 values[];
+};
+
+EmbeddingOutput embedding_output(uint dst) {
+    // Native history can leave the hidden row only word-aligned. Form
+    // the byte address without rounding it down to a vector boundary.
+    uvec2 address = uvec2(pc.arena);
+    uint carry;
+    uint low = uaddCarry(address.x, dst * 4u, carry);
+    return EmbeddingOutput(uvec2(low, address.y + (dst >> 30u) + carry));
+}
+
+vec4 expand_embedding4(uint low, uint high, float scale) {
+    uint packed = (low & 0x0f0f0f0fu) | ((high & 0x03030303u) << 4u);
+    ivec4 centered = ivec4((uvec4(packed) >> uvec4(0u, 8u, 16u, 24u)) & 63u) - 32;
+    return scale * vec4(centered);
+}
+
+void main() {
+    const uint width = TIED_Q6_BLOCKS * 256u;
+    uint t = gl_WorkGroupID.y;
+    uint block = gl_WorkGroupID.x;
+    if (!forward_active() || t >= pc.a[1] || block >= TIED_Q6_BLOCKS) return;
+
+    uint id;
+    if (pc.a[0] == 0u) id = pc.control.w[IO_INPUT + t];
+    else id = pc.control.w[1];
+
+#ifdef BOTPSY_HEAD_BLOCK_MAJOR
+    uint block_word = tied_q6_block_word(pc.a[3], id, block, true);
+#else
+    uint block_word = tied_q6_block_word(pc.a[3], id, block, false);
+#endif
+
+    // Each lane expands four adjacent bytes in two planes of the same
+    // 128-column half. Those planes share both packed bitplane words.
+    uint lane = gl_LocalInvocationID.x;
+    uint word = lane & 7u;
+    uint plane = (lane >> 3u) & 1u;
+    uint half_block = lane >> 4u;
+    uint scale_index = half_block * 8u + plane * 2u + (word >> 2u);
+    int scale_shift = int((scale_index & 3u) * 8u);
+    float d = unpackHalf2x16(pc.weights.w[block_word]).x;
+    float d0 = d * float(bitfieldExtract(quant_q6_scale_word(block_word, scale_index), scale_shift, 8));
+    float d1 = d * float(bitfieldExtract(quant_q6_scale_word(block_word, scale_index + 4u), scale_shift, 8));
+    uint low = pc.weights.w[block_word + 5u + half_block * 16u + plane * 8u + word];
+    uint high = pc.weights.w[block_word + 37u + half_block * 8u + word] >> (plane * 2u);
+    uint dst = pc.a[4] + t * width + block * 256u + half_block * 128u + 4u * (lane & 15u);
+    EmbeddingOutput out_row = embedding_output(dst);
+    out_row.values[0] = expand_embedding4(low, high, d0);
+    // The second plane starts 64 columns, or 16 vectors, later.
+    out_row.values[16] = expand_embedding4(low >> 4u, high >> 4u, d1);
+}

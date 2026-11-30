@@ -1,0 +1,82 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "norm_reduce.glsl"
+
+layout(local_size_x = 128) in;
+
+#ifndef BOTPSY_RESIDUAL_NORM
+// The standard RMSNorm recorder dispatches only HIDDEN=1024. Name the
+// eight values statically so residency does not depend on loop unrolling
+// or lowering a dynamically indexed private array to registers.
+#define NORM_COMPONENTS(op) op(0) op(1) op(2) op(3) op(4) op(5) op(6) op(7)
+#endif
+
+void main() {
+    uint t = pc.a[2] + gl_WorkGroupID.y;
+    if (!forward_active() || t >= pc.a[1]) return;
+
+    const uint width = 1024u;
+    const float reciprocal_width = 1.0 / float(width);
+    if (pc.a[5] != width) return;
+    uint src = pc.a[3] + t * width;
+    // Final readout selects a single source token and writes canonical row zero.
+    uint dst_token = pc.a[7] == 0u ? t : 0u;
+    uint dst = pc.a[4] + dst_token * width;
+    uint lane = gl_LocalInvocationID.x;
+    float sum = 0.0;
+#ifndef BOTPSY_RESIDUAL_NORM
+#define LOAD(i) \
+    float v##i = getf(src + lane + 128u * uint(i)); \
+    sum = fma(v##i, v##i, sum);
+    NORM_COMPONENTS(LOAD)
+#undef LOAD
+#else
+    // Each lane owns the same eight hidden components in both phases.
+    float resident[8];
+    for (uint col = lane; col < width; col += 128u) {
+        float v = getf(src + col);
+        float residual = add_residual(v, getf(pc.a[8] + t * width + col));
+        resident[col / 128u] = residual;
+        putf(src + col, residual);
+        v = residual;
+        sum = fma(v, v, sum);
+    }
+#endif
+    float scale = reduce_rms_inverse(sum, lane, reciprocal_width, 1e-6);
+    bool split_scale = scale == 0.0;
+    if (split_scale) {
+        // Epsilon is negligible once the unscaled sum overflows.
+        sum = 0.0;
+#ifndef BOTPSY_RESIDUAL_NORM
+#define ACCUMULATE(i) \
+        float small##i = v##i * NORM_DOWN; \
+        sum = fma(small##i, small##i, sum);
+        NORM_COMPONENTS(ACCUMULATE)
+#undef ACCUMULATE
+#else
+        for (uint col = lane; col < width; col += 128u) {
+            float v = resident[col / 128u] * NORM_DOWN;
+            sum = fma(v, v, sum);
+        }
+#endif
+        scale = reduce_rms_inverse(sum, lane, reciprocal_width, 0.0);
+    }
+
+#ifndef BOTPSY_RESIDUAL_NORM
+#define WEIGHT(i) weightf(pc.a[6] + lane + 128u * uint(i))
+    vec4 first = rms_gain(vec4(v0, v1, v2, v3), scale, split_scale,
+                          vec4(WEIGHT(0), WEIGHT(1), WEIGHT(2), WEIGHT(3)));
+    vec4 second = rms_gain(vec4(v4, v5, v6, v7), scale, split_scale,
+                           vec4(WEIGHT(4), WEIGHT(5), WEIGHT(6), WEIGHT(7)));
+#undef WEIGHT
+#define STORE(i) \
+    putf(dst + lane + 128u * uint(i), (i < 4 ? first : second)[i % 4]);
+    NORM_COMPONENTS(STORE)
+#undef STORE
+#else
+    for (uint col = lane; col < width; col += 128u) {
+        putf(dst + col, rms_gain(resident[col / 128u], scale, split_scale, weightf(pc.a[6] + col)));
+    }
+#endif
+}
